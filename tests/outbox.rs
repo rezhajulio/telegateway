@@ -512,6 +512,70 @@ async fn probe_permanent_error_closes_breaker_without_dead_lettering() {
 }
 
 #[tokio::test]
+async fn probe_permanent_error_wakes_other_backed_off_rows() {
+    let router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(|body: String| async move {
+            if body.contains("bad") {
+                axum::http::StatusCode::BAD_REQUEST
+            } else {
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let db = TestDb::new();
+    let store = Store::open(db.path()).await.unwrap();
+    store
+        .insert("demo", 1, Some(1), r#"{"bad":true}"#)
+        .await
+        .unwrap();
+    store
+        .insert("demo", 2, Some(2), r#"{"good":true}"#)
+        .await
+        .unwrap();
+
+    // Back off row 2 as if it previously failed during the outage.
+    let claimed = store.claim_due("demo", 2).await.unwrap();
+    store.requeue(&[claimed[0].id]).await.unwrap();
+    store.mark_failed(claimed[1].id, "down", 5).await.unwrap();
+
+    let mut breaker = CircuitBreaker::new(
+        "demo".to_owned(),
+        1,
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+    );
+    breaker.on_failure(Instant::now());
+    let d = Dispatcher::new(
+        store.clone(),
+        reqwest::Client::new(),
+        test_bot(format!("http://{addr}/webhook")),
+        5,
+        Duration::from_millis(50),
+        Arc::new(Notify::new()),
+        breaker,
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(d.decide(), Decision::Probe);
+
+    // Probe hits row 1 (400): breaker closes and wakes backed-off row 2.
+    assert!(!d.probe().await);
+    assert_eq!(d.decide(), Decision::Allow);
+
+    // Next drain dead-letters row 1 and immediately delivers row 2 without
+    // waiting out row 2's backoff timer.
+    assert_eq!(d.drain_once().await, 2);
+    assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
+    assert_eq!(store.status_of("demo", 2).await.unwrap(), "delivered");
+}
+
+#[tokio::test]
 async fn dispatcher_delivers_pending_rows() {
     let (downstream, mut rx) = stub_downstream(0).await;
     let db = TestDb::new();

@@ -72,9 +72,22 @@ pub struct Store {
 
 impl Store {
     /// Open (creating) the database, run migrations, and requeue rows left
-    /// `in_flight` by a previous run as `pending` (preserving their backoff
-    /// and attempt count): they may never have been delivered.
+    /// `in_flight` by a previous run as `pending` (keeping their attempt
+    /// count): they may never have been delivered.
     pub async fn open(path: &str) -> Result<Self, sqlx::Error> {
+        Self::open_inner(path, None).await
+    }
+
+    /// Open the database and dead-letter any leftover `in_flight` rows that
+    /// have already reached `max_attempts`, requeueing the rest as `pending`.
+    pub async fn open_with_max_attempts(
+        path: &str,
+        max_attempts: u32,
+    ) -> Result<Self, sqlx::Error> {
+        Self::open_inner(path, Some(max_attempts)).await
+    }
+
+    async fn open_inner(path: &str, max_attempts: Option<u32>) -> Result<Self, sqlx::Error> {
         // WAL mode with Synchronous::Normal avoids fsync per transaction while
         // maintaining crash safety against application/OS failure.
         let options = SqliteConnectOptions::new()
@@ -84,13 +97,15 @@ impl Store {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .acquire_timeout(Duration::from_secs(2))
+            .max_connections(16)
+            .acquire_timeout(Duration::from_secs(5))
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let store = Self { pool };
-        store.reset_in_flight(None).await?;
+        store
+            .reset_in_flight_with_max_attempts(None, max_attempts)
+            .await?;
         Ok(store)
     }
 
@@ -116,18 +131,75 @@ impl Store {
     }
 
     /// Requeue `in_flight` rows back to `pending`, keeping their attempt
-    /// count and backoff untouched so a crash-looping row does not retry
-    /// without backoff. With `stale_after`, only rows claimed longer ago than
-    /// that are requeued (the runtime sweeper); without it, every `in_flight`
-    /// row is requeued (startup recovery).
+    /// count intact. With `stale_after`, only rows claimed longer ago than
+    /// that are affected (the runtime sweeper); without it, every `in_flight`
+    /// row is affected (startup recovery).
     ///
     /// `claim_due` stamps `next_attempt_at` with the claim time while a row is
     /// `in_flight`, so it doubles as the staleness clock here.
     pub async fn reset_in_flight(&self, stale_after: Option<Duration>) -> Result<u64, sqlx::Error> {
-        let res = match stale_after {
-            Some(max_age) => {
-                let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
-                let cutoff = now_millis().saturating_sub(max_age_ms);
+        self.reset_in_flight_with_max_attempts(stale_after, None)
+            .await
+    }
+
+    /// Like [`Store::reset_in_flight`], but when `max_attempts` is `Some`,
+    /// stale `in_flight` rows that have already reached `max_attempts` are
+    /// dead-lettered instead of requeued, preventing crash-looping rows from
+    /// looping forever.
+    pub async fn reset_in_flight_with_max_attempts(
+        &self,
+        stale_after: Option<Duration>,
+        max_attempts: Option<u32>,
+    ) -> Result<u64, sqlx::Error> {
+        let cutoff = stale_after.map(|max_age| {
+            let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+            now_millis().saturating_sub(max_age_ms)
+        });
+
+        let mut dead_lettered = 0u64;
+        if let Some(max) = max_attempts {
+            let res = match cutoff {
+                Some(cutoff) => {
+                    sqlx::query(
+                        "UPDATE outbox
+                         SET status = 'dead',
+                             next_attempt_at = NULL,
+                             last_error = COALESCE(last_error, 'stale in-flight claim exceeded max attempts')
+                         WHERE status = 'in_flight'
+                           AND attempts >= ?
+                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                    )
+                    .bind(i64::from(max))
+                    .bind(cutoff)
+                    .execute(&self.pool)
+                    .await?
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE outbox
+                         SET status = 'dead',
+                             next_attempt_at = NULL,
+                             last_error = COALESCE(last_error, 'in-flight claim exceeded max attempts')
+                         WHERE status = 'in_flight'
+                           AND attempts >= ?",
+                    )
+                    .bind(i64::from(max))
+                    .execute(&self.pool)
+                    .await?
+                }
+            };
+            dead_lettered = res.rows_affected();
+            if dead_lettered > 0 {
+                tracing::warn!(
+                    dead_lettered,
+                    stale_only = stale_after.is_some(),
+                    "outbox: dead-lettered in-flight updates that exhausted max_attempts"
+                );
+            }
+        }
+
+        let res = match cutoff {
+            Some(cutoff) => {
                 sqlx::query(
                     "UPDATE outbox SET status = 'pending'
                      WHERE status = 'in_flight'
@@ -151,7 +223,19 @@ impl Store {
                 "outbox: requeued in-flight updates"
             );
         }
-        Ok(requeued)
+        Ok(requeued + dead_lettered)
+    }
+
+    /// Cheap covering-index check for whether `(bot_id, update_id)` is
+    /// already stored (any status), without reading the payload column.
+    pub async fn exists(&self, bot_id: &str, update_id: i64) -> Result<bool, sqlx::Error> {
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM outbox WHERE bot_id = ? AND update_id = ? LIMIT 1")
+                .bind(bot_id)
+                .bind(update_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
     /// Insert an accepted update with an optional chat key. Returns `false` when
     /// the `(bot_id, update_id)` pair is already queued: a Telegram redelivery.
@@ -329,7 +413,7 @@ impl Store {
              SET status = CASE WHEN attempts >= ? THEN 'dead' ELSE 'pending' END,
                  next_attempt_at = CASE
                      WHEN attempts >= ? THEN NULL
-                     ELSE ? + MIN(3600000, MAX(?, CAST((5000 * (1 << MIN(MAX(attempts - 1, 0), 10))) * ? AS INTEGER)))
+                     ELSE ? + MAX(?, CAST(MIN(3600000, 5000 * (1 << MIN(MAX(attempts - 1, 0), 10))) * ? AS INTEGER))
                  END,
                  last_error = ?
              WHERE id = ? AND status = 'in_flight'
@@ -415,21 +499,53 @@ impl Store {
     }
 
     /// Drop delivered rows older than `delivered_cutoff`, dead rows older
-    /// than `dead_cutoff` (both unix millis).
+    /// than `dead_cutoff` (both unix millis), and dead letters beyond
+    /// `max_dead_per_bot` per bot. Deletes in bounded batches so pruning a
+    /// large backlog does not hold SQLite's write lock across the full table.
     pub async fn prune(
         &self,
         delivered_cutoff: i64,
         dead_cutoff: i64,
         max_dead_per_bot: i64,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM outbox WHERE status = 'delivered' AND created_at < ?")
+        const BATCH_SIZE: i64 = 1000;
+
+        loop {
+            let res = sqlx::query(
+                "DELETE FROM outbox WHERE id IN (
+                   SELECT id FROM outbox
+                   WHERE status = 'delivered' AND created_at < ?
+                   LIMIT ?
+                 )",
+            )
             .bind(delivered_cutoff)
+            .bind(BATCH_SIZE)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM outbox WHERE status = 'dead' AND created_at < ?")
+            if (res.rows_affected() as i64) < BATCH_SIZE {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        loop {
+            let res = sqlx::query(
+                "DELETE FROM outbox WHERE id IN (
+                   SELECT id FROM outbox
+                   WHERE status = 'dead' AND created_at < ?
+                   LIMIT ?
+                 )",
+            )
             .bind(dead_cutoff)
+            .bind(BATCH_SIZE)
             .execute(&self.pool)
             .await?;
+            if (res.rows_affected() as i64) < BATCH_SIZE {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
         // Cap dead letters per bot: keep only the newest `max_dead_per_bot`.
         sqlx::query(
             "DELETE FROM outbox WHERE id IN (
@@ -445,14 +561,14 @@ impl Store {
         Ok(())
     }
 
-    /// Requeue claimed rows as pending without burning attempts.
+    /// Requeue claimed (`in_flight`) rows as pending without burning attempts.
     /// Used when the circuit breaker opens mid-drain or during shutdown.
     pub async fn requeue(&self, ids: &[i64]) -> Result<(), sqlx::Error> {
         if ids.is_empty() {
             return Ok(());
         }
         let mut builder = sqlx::QueryBuilder::new(
-            "UPDATE outbox SET status = 'pending', attempts = MAX(attempts - 1, 0) WHERE id IN (",
+            "UPDATE outbox SET status = 'pending', attempts = MAX(attempts - 1, 0) WHERE status = 'in_flight' AND id IN (",
         );
         let mut separated = builder.separated(", ");
         for id in ids {
@@ -649,5 +765,80 @@ mod tests {
         let reclaimed = store.claim_due("demo", 32).await.expect("reclaim");
         assert_eq!(reclaimed.len(), 1);
         assert_eq!(reclaimed[0].attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn reset_in_flight_dead_letters_rows_at_max_attempts() {
+        let (_dir, store) = fresh_store().await;
+        store
+            .insert("demo", 1, Some(7), "{}")
+            .await
+            .expect("insert");
+
+        // Claim twice (attempts = 2, equal to max_attempts = 2).
+        store.claim_due("demo", 1).await.expect("claim 1");
+        store
+            .reset_in_flight_with_max_attempts(Some(Duration::ZERO), Some(2))
+            .await
+            .expect("sweep 1");
+        assert_eq!(store.status_of("demo", 1).await.expect("status"), "pending");
+
+        let claimed = store.claim_due("demo", 1).await.expect("claim 2");
+        assert_eq!(claimed[0].attempts, 2);
+
+        // Sweeping with max_attempts = 2 must dead-letter instead of requeuing forever.
+        let handled = store
+            .reset_in_flight_with_max_attempts(Some(Duration::ZERO), Some(2))
+            .await
+            .expect("sweep 2");
+        assert_eq!(handled, 1);
+        assert_eq!(store.status_of("demo", 1).await.expect("status"), "dead");
+    }
+
+    #[tokio::test]
+    async fn requeue_ignores_non_in_flight_rows() {
+        let (_dir, store) = fresh_store().await;
+        store.insert("demo", 1, None, "{}").await.expect("insert");
+        let rows = store.claim_due("demo", 1).await.expect("claim");
+        store.mark_delivered(rows[0].id).await.expect("delivered");
+
+        // Requeueing a delivered row must be a no-op.
+        store.requeue(&[rows[0].id]).await.expect("requeue");
+        assert_eq!(
+            store.status_of("demo", 1).await.expect("status"),
+            "delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn exists_checks_presence_without_reading_payload() {
+        let (_dir, store) = fresh_store().await;
+        assert!(!store.exists("demo", 42).await.expect("exists false"));
+        store.insert("demo", 42, None, "{}").await.expect("insert");
+        assert!(store.exists("demo", 42).await.expect("exists true"));
+    }
+
+    #[tokio::test]
+    async fn mark_failed_preserves_jitter_at_one_hour_cap() {
+        let (_dir, store) = fresh_store().await;
+        store.insert("demo", 1, None, "{}").await.expect("insert");
+        // Reach attempt 12 (above the 1h exponential ceiling).
+        for _ in 0..12 {
+            let rows = store.claim_due("demo", 1).await.expect("claim");
+            let delay = store
+                .mark_failed(rows[0].id, "err", 25)
+                .await
+                .expect("mark_failed")
+                .expect("retry");
+            if rows[0].attempts >= 11 {
+                let secs = delay.as_secs_f64();
+                assert!(
+                    (2880.0..=4320.0).contains(&secs),
+                    "attempt {} delay out of jittered 1h range: {secs}",
+                    rows[0].attempts
+                );
+            }
+            store.force_due(rows[0].id).await.expect("force_due");
+        }
     }
 }
