@@ -129,7 +129,7 @@ rate_limit_per_minute = 30
 | `circuit_breaker.failure_threshold` | Consecutive failures that trip the breaker (default `5`, min `1`). |
 | `circuit_breaker.cooldown_secs` | Pause before a recovery probe (default `60`, min `1`). |
 | `circuit_breaker.max_cooldown_secs` | Cap for doubling cooldown (default `600`, must be `>= cooldown_secs`). |
-| `admin.token`                | Bearer token for `/outbox/*` (min 32 chars). Route absent when unset. |
+| `admin.token`                | Bearer token for `/outbox/*` (min 32 printable non-whitespace ASCII chars). Route absent when unset. |
 | `admin.listen`               | Optional separate address for admin API; absent from public listener when set. |
 | `otel.endpoint`              | OTLP/HTTP collector base URL for traces and metrics. Export off when unset. |
 | `otel.service_name`          | `service.name` resource attribute (default `telegateway`).  |

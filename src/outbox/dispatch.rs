@@ -587,8 +587,10 @@ impl DispatcherInner {
                     // probe would consume and dead-letter the next row at HTTP
                     // round-trip speed. The row goes back to the queue, where
                     // normal delivery decides its fate (and records failure /
-                    // dead-letter metrics once), while other backed-off rows
-                    // are woken immediately so recovery does not stall.
+                    // dead-letter metrics once). Wake at most one other
+                    // backed-off row rather than the whole queue so recovery
+                    // is not wedged, while preserving backoff on remaining
+                    // rows if normal deliveries are still failing.
                     let err_str = error.to_string();
                     self.lock_breaker().on_success();
                     self.record_breaker_state();
@@ -600,11 +602,15 @@ impl DispatcherInner {
                             "failed to requeue the probe row after a permanent error"
                         );
                     }
-                    if let Err(e) = self.store.wake_pending(&self.bot.id).await {
+                    if let Err(e) = self
+                        .store
+                        .wake_oldest_pending_excluding(&self.bot.id, row.id)
+                        .await
+                    {
                         tracing::error!(
                             bot_id = %self.bot.id,
                             error = %e,
-                            "failed to wake pending rows after permanent-error probe"
+                            "failed to wake next pending row after permanent-error probe"
                         );
                     }
                     self.notify.notify_one();
@@ -692,8 +698,12 @@ pub async fn janitor(
     max_dead_per_bot: u64,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    // Defer the first prune by 5 minutes to avoid a startup write-lock spike
+    // while still pruning promptly in deployments with frequent restarts.
+    let initial_delay = Duration::from_secs(300);
     let period = Duration::from_secs(3600);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if *shutdown.borrow() {

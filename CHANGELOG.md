@@ -18,12 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   intermediate `serde_json::Value`.
 - `Store::exists` covering-index duplicate check on webhook ingress (avoids
   reading up to 1 MiB payloads just to test existence).
-- `migrations/003_indexes.sql` adding partial and status-leading SQLite
-  indexes for in-flight sweeps, pending-count gauges, admin listings, and
-  hourly pruning.
+- `migrations/003_indexes.sql` adding status-leading SQLite indexes
+  (`(status, id DESC)` and `(status, created_at)`) for in-flight sweeps,
+  pending-count gauges, admin listings, and hourly pruning.
+- `benches/gateway.rs` reproducible performance benchmark (`cargo bench`)
+  covering JSON envelope parsing, SQLite outbox queries at 50k rows, and
+  end-to-end webhook ingress.
 - `telegateway::ensure_crypto_provider()` helper to install the `aws-lc-rs`
   crypto provider for library callers and tests.
 - `Store::open_with_max_attempts`, `Store::reset_in_flight_with_max_attempts`,
+  `Store::wake_oldest_pending_excluding`,
   `in_flight_sweeper_with_max_attempts`, `Dispatcher::bot_id`, and
   `routes::admin::require_admin_auth` middleware.
 
@@ -65,9 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve jitter at the 1-hour backoff ceiling in
   `Store::mark_failed_with_min_delay`.
 - Stop waking the dispatcher on incoming webhooks while the circuit breaker
-  is open; record latency and delivery logs on successful probes; wake
-  backed-off rows when a 4xx probe closes the breaker; defer periodic
-  janitor/sweeper ticks with `MissedTickBehavior::Delay`.
+  is open; record latency and delivery logs on successful probes; wake at
+  most one other backed-off row when a 4xx probe closes the breaker (avoiding
+  attempt-burning across the full backlog if normal requests still fail);
+  defer the first janitor prune by 5 minutes and use
+  `MissedTickBehavior::Delay` on periodic timers.
 - Enforce admin bearer-token authentication in middleware before
   `Query<ListQuery>` runs so unauthenticated invalid query strings return
   `401` instead of `400`.

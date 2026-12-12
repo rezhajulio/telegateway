@@ -517,7 +517,7 @@ async fn probe_permanent_error_closes_breaker_without_dead_lettering() {
 }
 
 #[tokio::test]
-async fn probe_permanent_error_wakes_other_backed_off_rows() {
+async fn probe_permanent_error_wakes_only_one_other_backed_off_row() {
     let router = axum::Router::new().route(
         "/webhook",
         axum::routing::post(|body: String| async move {
@@ -541,14 +541,19 @@ async fn probe_permanent_error_wakes_other_backed_off_rows() {
         .await
         .unwrap();
     store
-        .insert("demo", 2, Some(2), r#"{"good":true}"#)
+        .insert("demo", 2, Some(2), r#"{"good":1}"#)
+        .await
+        .unwrap();
+    store
+        .insert("demo", 3, Some(3), r#"{"good":2}"#)
         .await
         .unwrap();
 
-    // Back off row 2 as if it previously failed during the outage.
-    let claimed = store.claim_due("demo", 2).await.unwrap();
+    // Back off rows 2 and 3 as if they previously failed during the outage.
+    let claimed = store.claim_due("demo", 3).await.unwrap();
     store.requeue(&[claimed[0].id]).await.unwrap();
     store.mark_failed(claimed[1].id, "down", 5).await.unwrap();
+    store.mark_failed(claimed[2].id, "down", 5).await.unwrap();
 
     let mut breaker = CircuitBreaker::new(
         "demo".to_owned(),
@@ -569,15 +574,17 @@ async fn probe_permanent_error_wakes_other_backed_off_rows() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(d.decide(), Decision::Probe);
 
-    // Probe hits row 1 (400): breaker closes and wakes backed-off row 2.
+    // Probe hits row 1 (400): breaker closes and wakes only row 2, keeping
+    // row 3's backoff intact so a still-failing downstream cannot burn
+    // attempts across the entire queue.
     assert!(!d.probe().await);
     assert_eq!(d.decide(), Decision::Allow);
 
-    // Next drain dead-letters row 1 and immediately delivers row 2 without
-    // waiting out row 2's backoff timer.
+    // Next drain dead-letters row 1 and delivers row 2; row 3 stays backed off.
     assert_eq!(d.drain_once().await, 2);
     assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
     assert_eq!(store.status_of("demo", 2).await.unwrap(), "delivered");
+    assert_eq!(store.status_of("demo", 3).await.unwrap(), "pending");
 }
 
 #[tokio::test]

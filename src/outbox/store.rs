@@ -607,6 +607,29 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Clear the backoff timer of a bot's oldest pending row other than
+    /// `exclude_id`. Used when a half-open probe gets a 4xx (proving
+    /// reachability without confirming general downstream health): waking at
+    /// most one other row avoids stalling recovery while preserving backoff
+    /// on the rest of the queue if normal requests are still failing.
+    pub async fn wake_oldest_pending_excluding(
+        &self,
+        bot_id: &str,
+        exclude_id: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "UPDATE outbox SET next_attempt_at = NULL
+             WHERE id = (SELECT id FROM outbox
+                         WHERE bot_id = ? AND status = 'pending' AND id != ?
+                         ORDER BY id LIMIT 1)",
+        )
+        .bind(bot_id)
+        .bind(exclude_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Pending row counts per bot, for the `telegateway.outbox.pending` gauge.
     pub async fn pending_counts(&self) -> Result<Vec<(String, i64)>, sqlx::Error> {
         let rows = sqlx::query(
