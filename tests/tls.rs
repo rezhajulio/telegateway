@@ -25,6 +25,7 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn serves_https_when_tls_configured() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (_dir, cert_path, key_path) = self_signed_pems();
     let cert_str = cert_path.to_str().unwrap();
@@ -81,6 +82,7 @@ webhook_secret = "s3cret"
 }
 #[tokio::test]
 async fn rejects_garbage_pem() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let cert_path = dir.path().join("cert.pem");
