@@ -876,3 +876,19 @@ async fn admin_on_separate_router_when_admin_listen_set() {
         .unwrap();
     assert_eq!(resp_admin.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn admin_list_without_token_returns_401_before_query_parsing() {
+    let (downstream, _rx) = stub_downstream().await;
+    let (_tmp, config) = test_config_full(downstream, 30, true);
+    let built = app::build_router(config).await.unwrap();
+
+    // `limit=notanumber` would fail Query<ListQuery> with 400 if auth did not
+    // run in middleware before extractors.
+    let resp = built
+        .router
+        .oneshot(admin_get("/outbox?limit=notanumber", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

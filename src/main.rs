@@ -52,9 +52,9 @@ async fn main() -> anyhow::Result<()> {
 
     let run_res = run_gateway(cfg).await;
 
-    // Flush pending telemetry before exit. Best-effort: shutdown failures
-    // are already logged by the SDK and must not fail the process.
-    telemetry.shutdown();
+    // Flush pending telemetry before exit. Run on a blocking thread so the
+    // synchronous OTLP flush does not stall a Tokio worker thread.
+    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
     run_res
 }
 
@@ -65,14 +65,15 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         .await
         .context("failed to build gateway")?;
 
-    let mut workers: JoinSet<anyhow::Result<&'static str>> = JoinSet::new();
+    let mut workers: JoinSet<anyhow::Result<String>> = JoinSet::new();
 
     // Spawn dispatchers (supervision: exiting before shutdown is an error)
     for dispatcher in built.dispatchers {
         let rx = shutdown_rx.clone();
+        let name = format!("dispatcher:{}", dispatcher.bot_id());
         workers.spawn(async move {
             dispatcher.run(rx).await;
-            Ok("dispatcher")
+            Ok(name)
         });
     }
 
@@ -83,7 +84,7 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let janitor_rx = shutdown_rx.clone();
     workers.spawn(async move {
         outbox::dispatch::janitor(janitor_store, janitor_days, janitor_max_dead, janitor_rx).await;
-        Ok("janitor")
+        Ok("janitor".to_owned())
     });
 
     // Spawn in-flight sweeper: a row stuck `in_flight` blocks later updates
@@ -91,16 +92,18 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let sweeper_store = built.store.clone();
     let sweeper_interval = Duration::from_secs(cfg.outbox.in_flight_sweep_secs);
     let sweeper_max_age = Duration::from_secs(cfg.outbox.in_flight_max_age_secs);
+    let sweeper_max_attempts = cfg.outbox.max_attempts;
     let sweeper_rx = shutdown_rx.clone();
     workers.spawn(async move {
-        outbox::dispatch::in_flight_sweeper(
+        outbox::dispatch::in_flight_sweeper_with_max_attempts(
             sweeper_store,
             sweeper_interval,
             sweeper_max_age,
+            sweeper_max_attempts,
             sweeper_rx,
         )
         .await;
-        Ok("in_flight_sweeper")
+        Ok("in_flight_sweeper".to_owned())
     });
 
     // Gauge task: refresh telegateway.outbox.pending, recording 0 for absent bots
@@ -109,6 +112,7 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let mut gauge_shutdown_rx = shutdown_rx.clone();
     workers.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -135,14 +139,16 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
                 }
             }
         }
-        Ok("gauge")
+        Ok("gauge".to_owned())
     });
 
     // Policy prune task: hourly call to built.policy.prune()
     let policy = built.policy.clone();
     let mut policy_shutdown_rx = shutdown_rx.clone();
     workers.spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let period = Duration::from_secs(3600);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -155,7 +161,7 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
                 }
             }
         }
-        Ok("policy_prune")
+        Ok("policy_prune".to_owned())
     });
 
     let router = built.router;
@@ -169,8 +175,12 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
 
     if cfg.auto_register {
         let cfg = cfg.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            register::register_all(&cfg, register::TELEGRAM_API_BASE).await;
+            tokio::select! {
+                () = register::register_all(&cfg, register::TELEGRAM_API_BASE) => {}
+                () = wait_for_shutdown(&mut rx) => {}
+            }
         });
     }
 
@@ -180,7 +190,12 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
             axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
                 .await
                 .context("failed to load TLS certificate/key")?;
-        spawn_sighup_reload(r_cfg.clone(), tls.cert_path.clone(), tls.key_path.clone());
+        spawn_sighup_reload(
+            r_cfg.clone(),
+            tls.cert_path.clone(),
+            tls.key_path.clone(),
+            shutdown_rx.clone(),
+        );
         Some(r_cfg)
     } else {
         None
@@ -189,8 +204,9 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let main_shutdown_rx = shutdown_rx.clone();
     let admin_shutdown_rx = shutdown_rx.clone();
 
-    // Build admin server future if admin listener is configured
-    let admin_server_fut = if let Some(admin_r) = admin_router {
+    // Parse admin listener address before spawning either server so startup
+    // fails fast on invalid config.
+    let admin_target = if let Some(admin_r) = admin_router {
         let admin_listen = cfg
             .admin
             .as_ref()
@@ -199,53 +215,79 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         let admin_addr: SocketAddr = admin_listen
             .parse()
             .context("invalid admin.listen address in config")?;
-        let admin_tls = rustls_config.clone();
-        Some(serve_router(
-            admin_addr,
-            admin_r,
-            admin_tls,
-            admin_shutdown_rx,
-            "admin",
-        ))
+        Some((admin_addr, admin_r))
     } else {
         None
     };
 
-    let main_server_fut = serve_router(addr, router, rustls_config, main_shutdown_rx, "main");
+    // Spawn servers as tasks so `tokio::select!` does not drop them before
+    // `shutdown_tx` triggers graceful drain.
+    let mut main_server = Some(tokio::spawn(serve_router(
+        addr,
+        router,
+        rustls_config.clone(),
+        main_shutdown_rx,
+        "main",
+    )));
+    let mut admin_server = admin_target.map(|(admin_addr, admin_r)| {
+        tokio::spawn(serve_router(
+            admin_addr,
+            admin_r,
+            rustls_config,
+            admin_shutdown_rx,
+            "admin",
+        ))
+    });
 
     // Run server(s) and supervisor concurrently
     let mut unexpected_exit: Option<String> = None;
 
     tokio::select! {
         sig = shutdown_signal() => {
-            tracing::info!(signal = sig, "shutdown requested; draining workers");
+            tracing::info!(signal = sig, "shutdown requested; draining servers and workers");
         }
-        res = main_server_fut => {
-            if let Err(e) = res {
-                tracing::error!(error = %e, "main server exited with error");
-                unexpected_exit = Some(format!("main server error: {e}"));
-            } else {
-                unexpected_exit = Some("main server exited prematurely".to_owned());
+        res = async { main_server.as_mut().expect("main server task present").await } => {
+            main_server = None;
+            match res {
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "main server exited with error");
+                    unexpected_exit = Some(format!("main server error: {e}"));
+                }
+                Ok(Ok(())) => {
+                    unexpected_exit = Some("main server exited prematurely".to_owned());
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "main server task panicked");
+                    unexpected_exit = Some(format!("main server panicked: {e}"));
+                }
             }
         }
         res = async {
-            if let Some(fut) = admin_server_fut {
-                fut.await
+            if let Some(handle) = admin_server.as_mut() {
+                handle.await
             } else {
                 std::future::pending().await
             }
         } => {
-            if let Err(e) = res {
-                tracing::error!(error = %e, "admin server exited with error");
-                unexpected_exit = Some(format!("admin server error: {e}"));
-            } else {
-                unexpected_exit = Some("admin server exited prematurely".to_owned());
+            admin_server = None;
+            match res {
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "admin server exited with error");
+                    unexpected_exit = Some(format!("admin server error: {e}"));
+                }
+                Ok(Ok(())) => {
+                    unexpected_exit = Some("admin server exited prematurely".to_owned());
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "admin server task panicked");
+                    unexpected_exit = Some(format!("admin server panicked: {e}"));
+                }
             }
         }
         Some(worker_res) = workers.join_next() => {
             match worker_res {
                 Ok(Ok(name)) => {
-                    tracing::error!(worker = name, "worker exited unexpectedly before shutdown");
+                    tracing::error!(worker = %name, "worker exited unexpectedly before shutdown");
                     unexpected_exit = Some(format!("worker '{name}' exited prematurely"));
                 }
                 Ok(Err(e)) => {
@@ -263,18 +305,54 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     // Signal shutdown to all workers and servers
     let _ = shutdown_tx.send(true);
 
-    // Join workers with bounded 35s timeout
+    // Gracefully drain servers and workers with a bounded 35s timeout
     let drain_timeout = Duration::from_secs(35);
     let drain = async {
-        while let Some(res) = workers.join_next().await {
-            if let Err(e) = res {
-                tracing::warn!(error = %e, "worker join error during shutdown");
-            }
-        }
+        tokio::join!(
+            async {
+                if let Some(handle) = main_server.as_mut() {
+                    match handle.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "main server error during shutdown")
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "main server join error during shutdown")
+                        }
+                    }
+                }
+            },
+            async {
+                if let Some(handle) = admin_server.as_mut() {
+                    match handle.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "admin server error during shutdown")
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "admin server join error during shutdown")
+                        }
+                    }
+                }
+            },
+            async {
+                while let Some(res) = workers.join_next().await {
+                    if let Err(e) = res {
+                        tracing::warn!(error = %e, "worker join error during shutdown");
+                    }
+                }
+            },
+        );
     };
 
     if tokio::time::timeout(drain_timeout, drain).await.is_err() {
-        tracing::warn!("timeout joining workers on shutdown; aborting remaining");
+        tracing::warn!("timeout draining servers/workers on shutdown; aborting remaining");
+        if let Some(handle) = main_server {
+            handle.abort();
+        }
+        if let Some(handle) = admin_server {
+            handle.abort();
+        }
         workers.abort_all();
     }
 
@@ -288,6 +366,14 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow_and_update() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn serve_router(
     addr: SocketAddr,
     router: axum::Router,
@@ -296,11 +382,7 @@ async fn serve_router(
     name: &'static str,
 ) -> anyhow::Result<()> {
     let wait_shutdown = async move {
-        while !*shutdown_rx.borrow_and_update() {
-            if shutdown_rx.changed().await.is_err() {
-                break;
-            }
-        }
+        wait_for_shutdown(&mut shutdown_rx).await;
     };
 
     match rustls_config {
@@ -336,6 +418,7 @@ fn spawn_sighup_reload(
     rustls_config: axum_server::tls_rustls::RustlsConfig,
     cert_path: String,
     key_path: String,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     #[cfg(unix)]
     {
@@ -349,15 +432,25 @@ fn spawn_sighup_reload(
                     return;
                 }
             };
-            while sighup.recv().await.is_some() {
-                tracing::info!("received SIGHUP; reloading TLS certificate and key");
-                match rustls_config
-                    .reload_from_pem_file(&cert_path, &key_path)
-                    .await
-                {
-                    Ok(()) => tracing::info!("TLS certificate and key successfully reloaded"),
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to reload TLS cert/key; retaining old cert")
+            loop {
+                tokio::select! {
+                    sig = sighup.recv() => {
+                        if sig.is_none() {
+                            break;
+                        }
+                        tracing::info!("received SIGHUP; reloading TLS certificate and key");
+                        match rustls_config
+                            .reload_from_pem_file(&cert_path, &key_path)
+                            .await
+                        {
+                            Ok(()) => tracing::info!("TLS certificate and key successfully reloaded"),
+                            Err(e) => {
+                                tracing::error!(error = %e, "failed to reload TLS cert/key; retaining old cert")
+                            }
+                        }
+                    }
+                    () = wait_for_shutdown(&mut shutdown_rx) => {
+                        break;
                     }
                 }
             }
@@ -365,7 +458,7 @@ fn spawn_sighup_reload(
     }
     #[cfg(not(unix))]
     {
-        let _ = (rustls_config, cert_path, key_path);
+        let _ = (rustls_config, cert_path, key_path, shutdown_rx);
     }
 }
 

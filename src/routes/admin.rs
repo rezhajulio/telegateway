@@ -5,8 +5,9 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -102,7 +103,7 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
         }
     };
     let bot = match state.bot(&req.bot_id) {
-        Some(bot) => bot.clone(),
+        Some(bot) => bot,
         None => return (StatusCode::NOT_FOUND, "unknown bot").into_response(),
     };
 
@@ -156,7 +157,7 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
         replay = true,
         "replaying update"
     );
-    match deliver_payload(&state.http, &bot, update_id, &payload).await {
+    match deliver_payload(&state.http, bot, update_id, &payload).await {
         Ok(status) => {
             crate::otel::metrics()
                 .updates_replayed
@@ -165,7 +166,7 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 StatusCode::OK,
                 Json(ReplayResponse {
                     ok: true,
-                    bot_id: bot.id,
+                    bot_id: bot.id.clone(),
                     update_id,
                     downstream_status: Some(status.as_u16()),
                     error: None,
@@ -177,7 +178,7 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
             StatusCode::BAD_GATEWAY,
             Json(ReplayResponse {
                 ok: false,
-                bot_id: bot.id,
+                bot_id: bot.id.clone(),
                 update_id,
                 downstream_status: None,
                 error: Some(error.to_string()),
@@ -185,6 +186,19 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
         )
             .into_response(),
     }
+}
+
+/// Middleware enforcing admin bearer-token authentication before any
+/// request extractors (such as `Query` or body parsers) execute.
+pub async fn require_admin_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !admin_ok(&state, req.headers()) {
+        return admin_denied(&state);
+    }
+    next.run(req).await
 }
 
 /// Whether the request carries the admin token. When no token is

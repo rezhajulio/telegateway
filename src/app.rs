@@ -44,12 +44,24 @@ pub struct BuiltApp {
 /// wraps from the inside out, meaning the last `.layer` added is outermost.
 /// When using `tower::ServiceBuilder`, layers are declared outside-in:
 /// the first layer declared is the outermost layer encountering requests.
-/// The request pipeline here processes: tracing -> body size limit (1 MiB)
-/// -> request timeout (504 Gateway Timeout after 30s) -> load shedding /
-/// concurrency limit (503 Service Unavailable when 512 in-flight requests
-/// are exceeded) -> route handler.
+///
+/// The request pipeline here processes:
+/// - All routes: tracing -> request timeout (504 Gateway Timeout after 30s).
+/// - Webhook & admin routes: body size limit (1 MiB) -> load shedding /
+///   concurrency limit (503 Service Unavailable when 512 in-flight requests
+///   are exceeded) -> admin auth (on admin routes) -> route handler.
+/// - Health probes (`/healthz`, `/readyz`) intentionally bypass the
+///   concurrency guard and load shedder so orchestrator liveness checks
+///   remain responsive under webhook traffic spikes.
 pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
-    let store = Store::open(&config.outbox.path)
+    if config.outbox.in_flight_max_age_secs <= 25 {
+        tracing::warn!(
+            in_flight_max_age_secs = config.outbox.in_flight_max_age_secs,
+            "outbox.in_flight_max_age_secs is at or below the 25s downstream delivery timeout; \
+             slow deliveries may be requeued and duplicated while still in flight"
+        );
+    }
+    let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
         .await
         .context("failed to open outbox database")?;
     let http = reqwest::Client::builder()
@@ -85,9 +97,10 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
 
     let policy = AdmissionPolicy::new(&config.bots);
     let admin_listen = config.admin.as_ref().and_then(|a| a.listen.clone());
+    let bots: HashMap<String, _> = config.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
     let state = AppState {
         policy: policy.clone(),
-        bots: Arc::new(config.bots),
+        bots: Arc::new(bots),
         http,
         store: store.clone(),
         notifies: Arc::new(notifies),
@@ -95,37 +108,53 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         max_pending: config.outbox.max_pending,
     };
 
-    let middleware = tower::ServiceBuilder::new()
+    let base_middleware = tower::ServiceBuilder::new()
         .layer(TraceLayer::new_for_http())
-        .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             Duration::from_secs(30),
-        ))
-        .layer(HandleErrorLayer::new(handle_middleware_error))
-        .layer(LoadShedLayer::new())
-        .layer(ConcurrencyLimitLayer::new(512));
+        ));
+
+    let make_guard = || {
+        tower::ServiceBuilder::new()
+            .layer(RequestBodyLimitLayer::new(1024 * 1024))
+            .layer(HandleErrorLayer::new(handle_middleware_error))
+            .layer(LoadShedLayer::new())
+            .layer(ConcurrencyLimitLayer::new(512))
+    };
+
+    let probe_routes = Router::new()
+        .route("/healthz", get(routes::health::healthz))
+        .route("/readyz", get(routes::health::readyz));
+
+    let webhook_routes = Router::new()
+        .route("/webhooks/{bot_id}", post(routes::webhook::webhook_handler))
+        .layer(make_guard());
+
+    let build_admin_routes = |state: &AppState| {
+        Router::new()
+            .route("/outbox", get(routes::admin::list_outbox))
+            .route("/outbox/replay", post(routes::admin::replay))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                routes::admin::require_admin_auth,
+            ))
+            .layer(make_guard())
+    };
 
     let (router, admin_router) = match admin_listen {
         Some(_) => {
-            let admin_router = Router::new()
-                .route("/outbox", get(routes::admin::list_outbox))
-                .route("/outbox/replay", post(routes::admin::replay))
-                .layer(middleware.clone())
+            let admin_router = build_admin_routes(&state)
+                .layer(base_middleware.clone())
                 .with_state(state.clone());
-            let public_router = Router::new()
-                .route("/healthz", get(routes::health::healthz))
-                .route("/readyz", get(routes::health::readyz))
-                .route("/webhooks/{bot_id}", post(routes::webhook::webhook_handler))
-                .layer(middleware)
+            let public_router = probe_routes
+                .merge(webhook_routes)
+                .layer(base_middleware)
                 .with_state(state);
             (public_router, Some(admin_router))
         }
         None => {
-            let mut router = Router::new()
-                .route("/healthz", get(routes::health::healthz))
-                .route("/readyz", get(routes::health::readyz))
-                .route("/webhooks/{bot_id}", post(routes::webhook::webhook_handler));
+            let mut router = probe_routes.merge(webhook_routes);
             if state.admin_token.is_some() {
                 tracing::warn!(
                     "admin routes (/outbox, /outbox/replay) are mounted on the public listener \
@@ -133,11 +162,9 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                      reachable by anyone who can reach `listen` — set a dedicated admin.listen \
                      to isolate them"
                 );
-                router = router
-                    .route("/outbox", get(routes::admin::list_outbox))
-                    .route("/outbox/replay", post(routes::admin::replay));
+                router = router.merge(build_admin_routes(&state));
             }
-            let router = router.layer(middleware).with_state(state);
+            let router = router.layer(base_middleware).with_state(state);
             (router, None)
         }
     };

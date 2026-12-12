@@ -181,9 +181,14 @@ pub fn init(config: Option<&OtelConfig>) -> anyhow::Result<Otel> {
 
     global::set_meter_provider(meter_provider.clone());
     global::set_text_map_propagator(TraceContextPropagator::new());
-    METRICS
+    if METRICS
         .set(Metrics::from_meter(meter_provider.meter("telegateway")))
-        .ok();
+        .is_err()
+    {
+        tracing::warn!(
+            "OpenTelemetry metrics already initialized; keeping existing process-wide instruments"
+        );
+    }
     ENABLED.store(true, Ordering::SeqCst);
 
     Ok(Otel {
