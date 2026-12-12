@@ -73,11 +73,26 @@ impl fmt::Debug for BotConfig {
         f.debug_struct("BotConfig")
             .field("id", &self.id)
             .field("bot_token", &self.bot_token.as_ref().map(|_| "[REDACTED]"))
-            .field("downstream_url", &self.downstream_url)
+            .field("downstream_url", &redact_url(&self.downstream_url))
             .field("webhook_secret", &"[REDACTED]")
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .field("allowed_updates", &self.allowed_updates)
             .finish()
+    }
+}
+
+/// Redact userinfo, path, and query string from a URL for safe debug logging,
+/// retaining only `scheme://host[:port]/[REDACTED]`.
+fn redact_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(url) => {
+            let host = url.host_str().unwrap_or("");
+            match url.port() {
+                Some(port) => format!("{}://{host}:{port}/[REDACTED]", url.scheme()),
+                None => format!("{}://{host}/[REDACTED]", url.scheme()),
+            }
+        }
+        Err(_) => "[REDACTED]".to_owned(),
     }
 }
 
@@ -453,9 +468,10 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     if let Some(admin) = &config.admin {
-        if admin.token.len() < 32 {
+        if admin.token.len() < 32 || !admin.token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(ConfigError::Validation(
-                "`admin.token` must be at least 32 characters long".to_owned(),
+                "`admin.token` must be at least 32 printable non-whitespace ASCII characters"
+                    .to_owned(),
             ));
         }
         if let Some(admin_listen) = &admin.listen {
@@ -945,6 +961,19 @@ webhook_secret = "other"
         let text = format!("{}\n[admin]\ntoken = \"short-token\"\n", valid_toml());
         let config: Config = toml::from_str(&text).unwrap();
         assert!(validate(&config).is_err());
+
+        // failure: whitespace-only or contains whitespace
+        let spaces = " ".repeat(32);
+        let text = format!("{}\n[admin]\ntoken = \"{spaces}\"\n", valid_toml());
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(validate(&config).is_err());
+
+        let text = format!(
+            "{}\n[admin]\ntoken = \"1234567890123456 890123456789012\"\n",
+            valid_toml()
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(validate(&config).is_err());
     }
 
     #[test]
@@ -1034,7 +1063,7 @@ token = "admin-secret-token-value-must-be-32-chars-long"
 [[bots]]
 id = "demo"
 bot_token = "bot-secret-token-value-12345"
-downstream_url = "http://127.0.0.1:8081/webhook"
+downstream_url = "http://bot-user:bot-pass@127.0.0.1:8081/webhook?secret=query-secret"
 webhook_secret = "webhook-secret-value-12345"
 "#;
         let config: Config = toml::from_str(text).unwrap();
@@ -1043,6 +1072,10 @@ webhook_secret = "webhook-secret-value-12345"
         assert!(!debug.contains("admin-secret-token-value-must-be-32-chars-long"));
         assert!(!debug.contains("bot-secret-token-value-12345"));
         assert!(!debug.contains("webhook-secret-value-12345"));
+        assert!(!debug.contains("bot-user"));
+        assert!(!debug.contains("bot-pass"));
+        assert!(!debug.contains("query-secret"));
+        assert!(debug.contains("http://127.0.0.1:8081/[REDACTED]"));
         assert!(debug.contains("[REDACTED]"));
     }
 }

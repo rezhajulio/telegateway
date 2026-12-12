@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Telegram update envelopes: parsing the raw JSON into `update_id`,
 //! kind, and chat key for routing, rate limiting, and deduplication.
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -18,6 +22,8 @@ pub enum UpdateKind {
     EditedChannelPost,
     /// `business_message`
     BusinessMessage,
+    /// `edited_business_message`
+    EditedBusinessMessage,
     /// `callback_query`
     CallbackQuery,
     /// `inline_query`
@@ -58,7 +64,7 @@ pub enum UpdateKind {
 
 /// The routing envelope of an update: the fields the gateway needs to make
 /// admission and routing decisions, without interpreting bot business logic.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateEnvelope {
     /// Telegram's update id; the dedupe key.
     pub update_id: i64,
@@ -95,6 +101,8 @@ pub fn envelope(value: &Value) -> Result<UpdateEnvelope, EnvelopeError> {
         (UpdateKind::EditedChannelPost, chat_id(m))
     } else if let Some(m) = value.get("business_message") {
         (UpdateKind::BusinessMessage, chat_id(m))
+    } else if let Some(m) = value.get("edited_business_message") {
+        (UpdateKind::EditedBusinessMessage, chat_id(m))
     } else if let Some(q) = value.get("callback_query") {
         (
             UpdateKind::CallbackQuery,
@@ -119,7 +127,12 @@ pub fn envelope(value: &Value) -> Result<UpdateEnvelope, EnvelopeError> {
     } else if value.get("poll").is_some() {
         (UpdateKind::Poll, None)
     } else if let Some(a) = value.get("poll_answer") {
-        (UpdateKind::PollAnswer, a.get("user").and_then(user_id))
+        (
+            UpdateKind::PollAnswer,
+            a.get("user")
+                .and_then(user_id)
+                .or_else(|| a.get("voter_chat").and_then(user_id)),
+        )
     } else if let Some(m) = value.get("my_chat_member") {
         (UpdateKind::MyChatMember, chat_id(m))
     } else if let Some(m) = value.get("chat_member") {
@@ -163,6 +176,358 @@ fn chat_id(message: &Value) -> Option<i64> {
 
 fn user_id(user: &Value) -> Option<i64> {
     user.get("id")?.as_i64()
+}
+
+/// Extract the routing envelope directly from raw JSON text in a single
+/// streaming pass without building an intermediate `serde_json::Value` DOM.
+///
+/// Still validates the entire JSON syntax (invalid JSON returns `Err`).
+pub fn envelope_from_str(json: &str) -> Result<UpdateEnvelope, EnvelopeError> {
+    let raw: StreamingUpdate =
+        serde_json::from_str(json).map_err(|e| EnvelopeError(format!("invalid json: {e}")))?;
+    let update_id = raw
+        .update_id
+        .and_then(|v| v.0)
+        .ok_or_else(|| EnvelopeError("missing or invalid `update_id`".to_owned()))?;
+
+    let (kind, chat_key) = if let Some(m) = raw.message {
+        (UpdateKind::Message, m.0)
+    } else if let Some(m) = raw.edited_message {
+        (UpdateKind::EditedMessage, m.0)
+    } else if let Some(m) = raw.channel_post {
+        (UpdateKind::ChannelPost, m.0)
+    } else if let Some(m) = raw.edited_channel_post {
+        (UpdateKind::EditedChannelPost, m.0)
+    } else if let Some(m) = raw.business_message {
+        (UpdateKind::BusinessMessage, m.0)
+    } else if let Some(m) = raw.edited_business_message {
+        (UpdateKind::EditedBusinessMessage, m.0)
+    } else if let Some(q) = raw.callback_query {
+        (UpdateKind::CallbackQuery, q.0)
+    } else if let Some(q) = raw.inline_query {
+        (UpdateKind::InlineQuery, q.0)
+    } else if let Some(q) = raw.chosen_inline_result {
+        (UpdateKind::ChosenInlineResult, q.0)
+    } else if let Some(q) = raw.shipping_query {
+        (UpdateKind::ShippingQuery, q.0)
+    } else if let Some(q) = raw.pre_checkout_query {
+        (UpdateKind::PreCheckoutQuery, q.0)
+    } else if raw.poll.is_some() {
+        (UpdateKind::Poll, None)
+    } else if let Some(a) = raw.poll_answer {
+        (UpdateKind::PollAnswer, a.0)
+    } else if let Some(m) = raw.my_chat_member {
+        (UpdateKind::MyChatMember, m.0)
+    } else if let Some(m) = raw.chat_member {
+        (UpdateKind::ChatMember, m.0)
+    } else if let Some(r) = raw.chat_join_request {
+        (UpdateKind::ChatJoinRequest, r.0)
+    } else if let Some(r) = raw.message_reaction {
+        (UpdateKind::MessageReaction, r.0)
+    } else if let Some(r) = raw.message_reaction_count {
+        (UpdateKind::MessageReactionCount, r.0)
+    } else if let Some(b) = raw.business_connection {
+        (UpdateKind::BusinessConnection, b.0)
+    } else if let Some(b) = raw.deleted_business_messages {
+        (UpdateKind::DeletedBusinessMessages, b.0)
+    } else if let Some(b) = raw.chat_boost {
+        (UpdateKind::ChatBoost, b.0)
+    } else if let Some(b) = raw.removed_chat_boost {
+        (UpdateKind::RemovedChatBoost, b.0)
+    } else if let Some(m) = raw.purchased_paid_media {
+        (UpdateKind::PurchasedPaidMedia, m.0)
+    } else {
+        (UpdateKind::Other, None)
+    };
+
+    Ok(UpdateEnvelope {
+        update_id,
+        kind,
+        chat_key,
+    })
+}
+
+#[derive(Deserialize)]
+struct StreamingUpdate {
+    update_id: Option<TolerantI64>,
+    message: Option<NestedChatId>,
+    edited_message: Option<NestedChatId>,
+    channel_post: Option<NestedChatId>,
+    edited_channel_post: Option<NestedChatId>,
+    business_message: Option<NestedChatId>,
+    edited_business_message: Option<NestedChatId>,
+    callback_query: Option<CallbackChatId>,
+    inline_query: Option<NestedFromId>,
+    chosen_inline_result: Option<NestedFromId>,
+    shipping_query: Option<NestedFromId>,
+    pre_checkout_query: Option<NestedFromId>,
+    poll: Option<IgnoredAny>,
+    poll_answer: Option<PollAnswerId>,
+    my_chat_member: Option<NestedChatId>,
+    chat_member: Option<NestedChatId>,
+    chat_join_request: Option<NestedChatId>,
+    message_reaction: Option<NestedChatId>,
+    message_reaction_count: Option<NestedChatId>,
+    business_connection: Option<NestedUserId>,
+    deleted_business_messages: Option<NestedChatId>,
+    chat_boost: Option<NestedChatId>,
+    removed_chat_boost: Option<NestedChatId>,
+    purchased_paid_media: Option<NestedFromId>,
+}
+
+/// Deserializes any JSON value, extracting `Some(i64)` only when it is an
+/// integer fitting in `i64` (matching `serde_json::Value::as_i64`).
+struct TolerantI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for TolerantI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TolerantI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(TolerantI64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(TolerantI64(i64::try_from(v).ok()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TolerantI64(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TolerantI64(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TolerantI64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TolerantI64(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TolerantI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TolerantI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extracts `obj.id` as `Option<i64>`, tolerating any non-object value.
+struct IdObject(Option<i64>);
+
+impl<'de> Deserialize<'de> for IdObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = IdObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with an optional `id`")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "id" {
+                        id = map.next_value::<TolerantI64>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(IdObject(id))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IdObject(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(IdObject(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+macro_rules! impl_nested_id {
+    ($name:ident, $field:literal) => {
+        struct $name(Option<i64>);
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a Telegram payload object")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut id = None;
+                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                            if key == $field {
+                                id = map.next_value::<IdObject>()?.0;
+                            } else {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                        Ok($name(id))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok($name(None))
+                    }
+                    fn visit_seq<A: de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok($name(None))
+                    }
+                }
+                deserializer.deserialize_any(V)
+            }
+        }
+    };
+}
+
+impl_nested_id!(NestedChatId, "chat");
+impl_nested_id!(NestedFromId, "from");
+impl_nested_id!(NestedUserId, "user");
+
+struct CallbackChatId(Option<i64>);
+
+impl<'de> Deserialize<'de> for CallbackChatId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CallbackChatId;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a callback_query object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut msg_chat = None;
+                let mut from_id = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "message" => msg_chat = map.next_value::<NestedChatId>()?.0,
+                        "from" => from_id = map.next_value::<IdObject>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CallbackChatId(msg_chat.or(from_id)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CallbackChatId(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CallbackChatId(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct PollAnswerId(Option<i64>);
+
+impl<'de> Deserialize<'de> for PollAnswerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = PollAnswerId;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a poll_answer object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut user = None;
+                let mut voter_chat = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "user" => user = map.next_value::<IdObject>()?.0,
+                        "voter_chat" => voter_chat = map.next_value::<IdObject>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PollAnswerId(user.or(voter_chat)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PollAnswerId(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PollAnswerId(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +680,39 @@ mod tests {
         let env = envelope(&media).unwrap();
         assert_eq!(env.kind, UpdateKind::PurchasedPaidMedia);
         assert_eq!(env.chat_key, Some(301));
+
+        let edited_biz = json!({
+            "update_id": 54,
+            "edited_business_message": { "chat": { "id": -1009 } }
+        });
+        let env = envelope(&edited_biz).unwrap();
+        assert_eq!(env.kind, UpdateKind::EditedBusinessMessage);
+        assert_eq!(env.chat_key, Some(-1009));
+        assert_eq!(envelope_from_str(&edited_biz.to_string()).unwrap(), env);
+
+        let poll_voter_chat = json!({
+            "update_id": 55,
+            "poll_answer": { "voter_chat": { "id": -1010 } }
+        });
+        let env = envelope(&poll_voter_chat).unwrap();
+        assert_eq!(env.kind, UpdateKind::PollAnswer);
+        assert_eq!(env.chat_key, Some(-1010));
+        assert_eq!(
+            envelope_from_str(&poll_voter_chat.to_string()).unwrap(),
+            env
+        );
+    }
+
+    #[test]
+    fn envelope_from_str_handles_escaped_keys_and_rejects_invalid_json() {
+        let raw = r#"{"update_id": 77, "message": {"extra\"key": 1, "chat": {"id": 88, "weird\u0020key": true}}}"#;
+        let env = envelope_from_str(raw).unwrap();
+        assert_eq!(env.update_id, 77);
+        assert_eq!(env.kind, UpdateKind::Message);
+        assert_eq!(env.chat_key, Some(88));
+
+        assert!(envelope_from_str("not valid json").is_err());
+        assert!(envelope_from_str(r#"{"update_id": 1, "message": {"chat": {"id": 2}}"#).is_err());
     }
 
     use proptest::prelude::*;
@@ -339,6 +737,7 @@ mod tests {
         #[test]
         fn envelope_never_panics_on_arbitrary_json(val in arb_json()) {
             let _ = envelope(&val);
+            let _ = envelope_from_str(&val.to_string());
         }
     }
 }

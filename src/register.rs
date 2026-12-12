@@ -68,7 +68,11 @@ pub async fn register_bot(
     bot: &BotConfig,
     public_url: &str,
 ) -> Result<(), RegisterError> {
-    let token = bot.bot_token.as_deref().unwrap_or("");
+    let token = bot
+        .bot_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| RegisterError::Refused("missing bot_token".to_owned()))?;
     let url = format!("{}/bot{token}/setWebhook", api_base.trim_end_matches('/'));
     let mut payload = serde_json::json!({
         "url": webhook_url(public_url, &bot.id),
@@ -88,6 +92,19 @@ pub async fn register_bot(
     let status = resp.status();
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(RegisterError::Status(status));
+    }
+    if !status.is_success() {
+        let description = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(RegisterError::Refused(description));
     }
     let body: serde_json::Value = resp
         .json()
@@ -145,27 +162,43 @@ pub async fn register_all_with_delay(config: &Config, api_base: &str, base_delay
         return;
     };
     let client = default_client();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+
     for bot in &config.bots {
-        if bot.bot_token.as_ref().map(|t| t.is_empty()).unwrap_or(true) {
+        if bot.bot_token.as_deref().is_none_or(str::is_empty) {
             tracing::debug!(
                 bot_id = %bot.id,
                 "skipping webhook registration: no bot_token"
             );
             continue;
         }
-        match register_bot_with_backoff(&client, api_base, bot, public_url, base_delay).await {
-            Ok(()) => tracing::info!(
-                bot_id = %bot.id,
-                url = webhook_url(public_url, &bot.id),
-                "webhook registered"
-            ),
-            Err(e) => tracing::warn!(
-                bot_id = %bot.id,
-                error = %e,
-                "webhook registration failed"
-            ),
-        }
+        let client = client.clone();
+        let api_base = api_base.to_owned();
+        let bot = bot.clone();
+        let public_url = public_url.to_owned();
+        let sem = std::sync::Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            match register_bot_with_backoff(&client, &api_base, &bot, &public_url, base_delay).await
+            {
+                Ok(()) => tracing::info!(
+                    bot_id = %bot.id,
+                    url = webhook_url(&public_url, &bot.id),
+                    "webhook registered"
+                ),
+                Err(e) => tracing::warn!(
+                    bot_id = %bot.id,
+                    error = %e,
+                    "webhook registration failed"
+                ),
+            }
+        });
     }
+
+    while set.join_next().await.is_some() {}
 }
 
 /// Register every bot that has a token. Failures are logged, never fatal:
