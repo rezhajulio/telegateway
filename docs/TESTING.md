@@ -9,6 +9,7 @@ cargo test breaker         # filter by name substring
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo llvm-cov --all-targets --summary-only   # line coverage (cargo install cargo-llvm-cov)
+cargo bench                                   # release benchmarks (JSON parsing, SQLite 50k rows, e2e webhook)
 ```
 
 CI runs fmt, clippy with `-D warnings`, and the tests under

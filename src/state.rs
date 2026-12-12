@@ -11,8 +11,8 @@ use crate::{config::BotConfig, outbox::Store, policy::AdmissionPolicy};
 /// Shared state injected into every handler.
 #[derive(Clone)]
 pub struct AppState {
-    /// Bot configs by id, for routing and forwarding.
-    pub bots: Arc<Vec<BotConfig>>,
+    /// Bot configs indexed by id for O(1) routing and forwarding.
+    pub bots: Arc<HashMap<String, BotConfig>>,
     /// Per-chat rate limiters.
     pub policy: AdmissionPolicy,
     /// Outbound HTTP client for downstream delivery.
@@ -31,6 +31,6 @@ pub struct AppState {
 impl AppState {
     /// Look up a bot's config by id.
     pub fn bot(&self, id: &str) -> Option<&BotConfig> {
-        self.bots.iter().find(|b| b.id == id)
+        self.bots.get(id)
     }
 }

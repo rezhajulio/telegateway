@@ -15,3 +15,9 @@ pub mod register;
 pub mod routes;
 pub mod state;
 pub mod telegram;
+
+/// Install the default `rustls` crypto provider (`aws-lc-rs`) if one has not
+/// already been installed for this process. Safe to call repeatedly.
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

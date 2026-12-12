@@ -39,10 +39,15 @@ fn test_bot(downstream_url: String) -> BotConfig {
     }
 }
 
+fn test_http_client() -> reqwest::Client {
+    telegateway::ensure_crypto_provider();
+    reqwest::Client::new()
+}
+
 fn dispatcher(store: Store, bot: BotConfig, concurrency: usize) -> Dispatcher {
     Dispatcher::new(
         store,
-        reqwest::Client::new(),
+        test_http_client(),
         bot.clone(),
         10,
         Duration::from_millis(50),
@@ -66,7 +71,7 @@ fn dispatcher_with_breaker(
 ) -> Dispatcher {
     Dispatcher::new(
         store,
-        reqwest::Client::new(),
+        test_http_client(),
         bot.clone(),
         10,
         Duration::from_millis(50),

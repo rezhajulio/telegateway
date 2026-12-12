@@ -101,13 +101,15 @@ impl CircuitBreaker {
     }
 
     /// A delivery failed. Trips the breaker at the threshold; a failed
-    /// probe reopens it with a doubled cooldown.
+    /// probe (once the cooldown has elapsed) reopens it with a doubled
+    /// cooldown. Failures from already-in-flight deliveries arriving while
+    /// the breaker is still in its open window do not re-double the cooldown.
     pub fn on_failure(&mut self, now: Instant) {
         match &self.state {
             State::Closed {
                 consecutive_failures,
             } => {
-                let next = consecutive_failures + 1;
+                let next = consecutive_failures.saturating_add(1);
                 if next >= self.failure_threshold {
                     tracing::warn!(
                         bot_id = %self.bot_id,
@@ -125,8 +127,14 @@ impl CircuitBreaker {
                     };
                 }
             }
-            State::Open { cooldown, .. } => {
-                let next_cooldown = (*cooldown * 2).min(self.max_cooldown);
+            State::Open {
+                opened_at,
+                cooldown,
+            } => {
+                if now < *opened_at + *cooldown {
+                    return;
+                }
+                let next_cooldown = cooldown.saturating_mul(2).min(self.max_cooldown);
                 tracing::warn!(
                     bot_id = %self.bot_id,
                     cooldown_secs = next_cooldown.as_secs(),
@@ -258,5 +266,22 @@ mod tests {
         assert_eq!(b.decide(t0 + Duration::from_millis(150)), Decision::Probe);
         b.on_success();
         assert_eq!(b.decide(t0 + Duration::from_millis(150)), Decision::Allow);
+    }
+
+    #[test]
+    fn concurrent_failures_while_already_open_do_not_double_cooldown() {
+        let mut b = breaker();
+        let t0 = Instant::now();
+        // Trip the breaker at t0 (cooldown = 100ms).
+        for _ in 0..3 {
+            b.on_failure(t0);
+        }
+        // In-flight concurrent failures arrive 5ms and 10ms later while still open.
+        b.on_failure(t0 + Duration::from_millis(5));
+        b.on_failure(t0 + Duration::from_millis(10));
+
+        // Cooldown must still be 100ms from t0 (probe due at t0 + 100ms),
+        // NOT doubled to 200ms/400ms.
+        assert_eq!(b.decide(t0 + Duration::from_millis(100)), Decision::Probe);
     }
 }

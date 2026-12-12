@@ -8,9 +8,10 @@ FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
+RUN mkdir -p src benches \
     && printf 'fn main() {}\n' > src/main.rs \
     && : > src/lib.rs \
+    && printf 'fn main() {}\n' > benches/gateway.rs \
     && cargo build --release --locked \
     && rm -rf src
 

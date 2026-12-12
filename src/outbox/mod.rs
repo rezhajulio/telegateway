@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Durable outbox: accepted updates are persisted to SQLite before the
 //! gateway answers Telegram, then delivered asynchronously with retries.
-//! Delivery is at-least-once, per-bot sequential, and ordering is best-effort
-//! (retries reorder). Downstream bots dedupe on `update_id`.
+//! Delivery is at-least-once and preserves per-chat order (with configurable
+//! concurrency across different chats). Downstream bots dedupe on `update_id`.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod breaker;

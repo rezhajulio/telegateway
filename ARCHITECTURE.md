@@ -19,7 +19,7 @@ Goals:
 - Enforce per-bot and per-chat admission policy before expensive bot work.
 - Route updates to the correct downstream bot over the private network.
 - Emit structured, correlatable logs for every accepted update.
-- Stay small: one static binary, no database, no control plane.
+- Stay small: one static binary with an embedded SQLite outbox, no external database, no control plane.
 
 Non-goals:
 
@@ -112,8 +112,10 @@ before answering Telegram, so a crashed or downed bot loses nothing.
 - **Delivery** runs one task per bot. It claims due rows atomically
   (`UPDATE ... RETURNING`, bumping `attempts`), forwards each downstream
   with a 5s connect timeout, 25s total timeout, no redirect following, and the
-  gateway correlation headers. Timeout yields status 504. Delivery errors
-  strip downstream and Telegram URLs to prevent credential leaks.
+  gateway correlation headers. Inbound request timeout yields status 504;
+  downstream delivery timeouts are retried in the outbox (or return 502 on
+  admin replay). Delivery errors strip downstream and Telegram URLs to
+  prevent credential leaks.
 - **Downstream status**: 4xx responses (except 408, 425, 429) dead-letter
   immediately and do not trip the circuit breaker. `Retry-After` headers on
   429 and 503 are honored.
@@ -121,12 +123,13 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   1h). After `outbox.max_attempts` failures the row is dead-lettered with
   its last error; `GET /outbox` lists the trail.
 - **Crashes and stuck claims**: on open, rows left `in_flight` are requeued
-  as `pending`, preserving existing backoff. At runtime a sweeper requeues
-  `in_flight` rows whose claim is older than `outbox.in_flight_max_age_secs`
-  (default 600) every `outbox.in_flight_sweep_secs` (default 60), so one
-  stuck claim cannot head-of-line block later updates in its chat. Attempts
-  and backoff are preserved, so a crash-looping row still dead-letters.
-  Delivery is at-least-once; downstream bots dedupe on `update_id`.
+  as `pending` (or dead-lettered if they already reached `outbox.max_attempts`).
+  At runtime a sweeper checks `in_flight` rows whose claim is older than
+  `outbox.in_flight_max_age_secs` (default 600) every
+  `outbox.in_flight_sweep_secs` (default 60), dead-lettering rows that
+  exhausted `max_attempts` and requeuing the rest so one stuck claim cannot
+  head-of-line block later updates in its chat. Delivery is at-least-once;
+  downstream bots dedupe on `update_id`.
 - **Circuit breaker**: each bot has an in-memory breaker (closed → open →
   half-open). After `circuit_breaker.failure_threshold` consecutive
   failures the dispatcher stops attempting delivery entirely instead of
@@ -139,36 +142,36 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   `outbox.delivered_retention_days` (default 7) and dead letters after
   30 days or beyond `outbox.max_dead_letters` per bot (oldest first). The schema enforces a status CHECK constraint and has an
   index tuned for atomic claims.
-- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried), with no ordering across chats. Delivery concurrency defaults to 1 (pure sequential delivery); when configured higher, updates for different chats are delivered concurrently up to `outbox.delivery_concurrency`, while updates for the same chat remain strictly sequential in update_id order. Downstream must deduplicate on `update_id`.
+- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried or dead-lettered), with no ordering across chats. Delivery concurrency defaults to 1 (pure sequential delivery); when configured higher, updates for different chats are delivered concurrently up to `outbox.delivery_concurrency`, while updates for the same chat remain strictly sequential in outbox insertion (`id`) order. Downstream must deduplicate on `update_id`.
 One crate, one binary.
 
-## 6. Design patterns
+## 7. Design patterns
 
 The codebase uses a small set of patterns, each mapped to the problem it
 solves:
 
 - **Decorator** — cross-cutting concerns (request tracing, body-size limit,
-  timeout, concurrency guard) are Tower layers wrapping the core router. Each
-  layer adds behavior without changing the handler.
+  timeout, concurrency guard, admin auth) are Tower/Axum layers wrapping the
+  core router. Each layer adds behavior without changing the handler.
 - **Chain of Responsibility** — the webhook handler is a pipeline of stages
-  (authenticate → adapt → admit → forward). Each stage either passes the
-  request on or terminates it with a response.
+  (authenticate → adapt → dedupe → admit → persist). Each stage either passes
+  the request on or terminates it with a response.
 - **Strategy** — admission policy is selected per bot from configuration
-  (per-bot quotas over a shared token-bucket mechanism). Storage and retry
-  strategies are the seam for the durable-outbox roadmap item.
-- **Adapter** — `telegram::envelope` converts Telegram's update JSON into the
-  gateway's internal routing envelope. The gateway never interprets bot
-  business logic; it only needs `update_id`, kind, and chat key.
-- **Observer** — every forwarding decision emits a structured tracing event;
-  log sinks, and later metrics exporters, subscribe without the handler
-  knowing about them.
-- **State** (roadmap) — the planned per-bot circuit breaker is a state
-  machine: closed → open → half-open.
+  (per-bot quotas over a shared token-bucket mechanism).
+- **Adapter** — `telegram::envelope` / `telegram::envelope_from_str` convert
+  Telegram's update JSON into the gateway's internal routing envelope. The
+  gateway never interprets bot business logic; it only needs `update_id`,
+  kind, and chat key.
+- **Observer** — every forwarding decision emits a structured tracing event
+  and optional OpenTelemetry spans/metrics without the handler knowing about
+  sinks.
+- **State** — the per-bot circuit breaker is a state machine: closed → open →
+  half-open.
 
 Not used: inheritance hierarchies, singletons, plugin frameworks. Shared
 state is an explicit `Arc<AppState>`.
 
-## 7. Configuration
+## 8. Configuration
 
 TOML file, validated at startup; the process refuses to start on invalid
 config rather than serving with a half-loaded one. Secrets come from the file
@@ -179,7 +182,7 @@ With `auto_register = true` and `public_url` set, the gateway calls
 `setWebhook` for every bot that has a `bot_token` when it starts, in a
 background task after the listener binds, retrying failures with backoff.
 Bots without a token are skipped.
-## 8. Security
+## 9. Security
 
 - Webhook secrets are compared in constant time.
 - Unknown bot ids return 404 without distinguishing "no such bot" from
@@ -190,7 +193,7 @@ Bots without a token are skipped.
   bot).
 - Outbound TLS uses Rustls with bundled roots; no OpenSSL dependency.
 
-## 9. Observability
+## 10. Observability
 
 - JSON structured logs via `tracing`; verbosity controlled by `RUST_LOG`.
 - Every forwarded update logs `bot_id`, `update_id`, update kind, chat key,
@@ -210,18 +213,20 @@ provider flush; dispatchers finish any in-flight delivery before stopping.
 If a dispatcher task exits unexpectedly, the process terminates with non-zero
 status so the orchestrator can restart it. SIGHUP triggers live reloading of
 TLS certificate and private key files.
-## 10. Failure handling
+## 11. Failure handling
 
 - The outbox is the durability boundary: once Telegram gets a 200, the
   update survives gateway restarts and downstream outages.
 - A 503 tells Telegram to retry; a policy rejection answers 200 so abusive
   traffic is not amplified by retries.
 - Delivery is at-least-once; downstream bots dedupe on `update_id`.
-- `ConcurrencyLimitLayer` (512) and `LoadShedLayer` bound in-flight ingress work;
-  excess connections are shed with 503 instead of queueing unboundedly.
+- `ConcurrencyLimitLayer` (512) and `LoadShedLayer` bound in-flight webhook
+  and admin work; excess requests are shed with 503 instead of queueing
+  unboundedly. `/healthz` and `/readyz` bypass load shedding so orchestrator
+  probes stay responsive under load.
 - Panics in a handler cannot take down the process: each connection is an
   independent Tokio task.
-## 11. Deployment
+## 12. Deployment
 
 Single static binary. Recommended topology: TLS edge → telegateway →
 bots, all on one private container network. Without an edge, the gateway

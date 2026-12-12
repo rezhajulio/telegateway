@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde_json::Value;
 
 use crate::{outbox::InsertOutcome, state::AppState, telegram};
 
@@ -37,41 +36,33 @@ pub async fn webhook_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    tracing::Span::current().record("bot_id", bot_id.as_str());
-
     let bot = match state.bot(&bot_id) {
-        Some(bot) => bot.clone(),
+        Some(bot) => bot,
         None => {
-            tracing::warn!(bot_id = %bot_id, "unknown bot");
+            tracing::warn!("unknown bot");
             return (StatusCode::NOT_FOUND, "unknown bot").into_response();
         }
     };
 
+    tracing::Span::current().record("bot_id", bot.id.as_str());
+
     if !secret_ok(&headers, &bot.webhook_secret) {
-        tracing::warn!(bot_id = %bot_id, "rejected: bad webhook secret");
+        tracing::warn!(bot_id = %bot.id, "rejected: bad webhook secret");
         return (StatusCode::UNAUTHORIZED, "bad webhook secret").into_response();
     }
 
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
-            tracing::warn!(bot_id = %bot_id, "rejected: invalid utf-8 payload");
+            tracing::warn!(bot_id = %bot.id, "rejected: invalid utf-8 payload");
             return (StatusCode::BAD_REQUEST, "invalid utf-8 payload").into_response();
         }
     };
 
-    let value: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(bot_id = %bot_id, error = %err, "rejected: invalid json");
-            return (StatusCode::BAD_REQUEST, "invalid json").into_response();
-        }
-    };
-
-    let envelope = match telegram::envelope(&value) {
+    let envelope = match telegram::envelope_from_str(body_str) {
         Ok(envelope) => envelope,
         Err(err) => {
-            tracing::warn!(bot_id = %bot_id, error = %err, "rejected: bad update envelope");
+            tracing::warn!(bot_id = %bot.id, error = %err, "rejected: bad update envelope");
             return (StatusCode::BAD_REQUEST, "bad update envelope").into_response();
         }
     };
@@ -83,25 +74,25 @@ pub async fn webhook_handler(
     // without inserting it runs first. Redeliveries already in the outbox
     // never reach `admit`, and an outbox-full 503 sheds without burning
     // quota. Two concurrent redeliveries of the same `update_id` can still
-    // both miss `find_payload` and both spend a token; `INSERT OR IGNORE`
+    // both miss `exists` and both spend a token; `INSERT OR IGNORE`
     // keeps one row. The cap itself is enforced atomically by
     // `insert_with_cap`, so the `pending_total` check below is only a cheap
     // pre-filter to keep the common shed path from spending a token. An
     // insert that loses the cap race after `admit` cannot give the token
     // back.
-    match state.store.find_payload(&bot_id, envelope.update_id).await {
-        Ok(Some(_)) => {
+    match state.store.exists(&bot_id, envelope.update_id).await {
+        Ok(true) => {
             tracing::debug!(
-                bot_id = %bot_id,
+                bot_id = %bot.id,
                 update_id = envelope.update_id,
                 "duplicate update ignored"
             );
             return (StatusCode::OK, "ok").into_response();
         }
-        Ok(None) => {}
+        Ok(false) => {}
         Err(err) => {
             tracing::error!(
-                bot_id = %bot_id,
+                bot_id = %bot.id,
                 update_id = envelope.update_id,
                 error = %err,
                 "outbox lookup failed"

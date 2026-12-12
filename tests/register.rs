@@ -218,3 +218,58 @@ async fn does_not_retry_refusal() {
     assert!(matches!(res, Err(RegisterError::Refused(_))));
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn does_not_retry_non_json_client_error() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = call_count.clone();
+
+    let router = Router::new().route(
+        "/bot{token}/setWebhook",
+        post(move || {
+            let count = count_clone.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::FORBIDDEN, "<html>Forbidden</html>")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = default_client();
+    let res = register_bot_with_backoff(
+        &client,
+        &base,
+        &test_bot(),
+        "https://gw.example.com",
+        Duration::from_millis(5),
+    )
+    .await;
+
+    assert!(matches!(res, Err(RegisterError::Refused(_))));
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "non-JSON 4xx must not be retried as a transport error"
+    );
+}
+
+#[tokio::test]
+async fn rejects_missing_bot_token() {
+    let client = default_client();
+    let bot = BotConfig {
+        bot_token: None,
+        ..test_bot()
+    };
+    let err = register_bot(
+        &client,
+        "http://127.0.0.1:1",
+        &bot,
+        "https://gw.example.com",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RegisterError::Refused(_)));
+}

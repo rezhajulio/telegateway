@@ -33,13 +33,15 @@ hourly.
 
 Accepted updates are delivered to the downstream bot asynchronously with
 retries. The `200` means "durable", not "delivered". Forwarded requests
-carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery ordering
-is at-least-once, per-bot sequential, best-effort order (retries reorder):
-downstream bots must deduplicate on `update_id`. The dedupe window equals
-delivered-row retention: rows are pruned after `outbox.delivered_retention_days`
-(default 7), so redeliveries of older updates are re-processed — at-least-once
-semantics. Outbound requests do not follow
-redirects, enforce a 5s connect timeout, and report 504 on timeout.
+carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery is
+at-least-once and preserves per-chat order (with configurable
+`outbox.delivery_concurrency` across different chats); downstream bots must
+deduplicate on `update_id`. The dedupe window equals delivered-row retention:
+rows are pruned after `outbox.delivered_retention_days` (default 7), so
+redeliveries of older updates are re-processed — at-least-once semantics.
+Outbound requests do not follow redirects, enforce a 5s connect timeout and a
+25s delivery timeout (inbound HTTP requests time out with `504` after 30s;
+replay returns `502` on downstream failure or timeout).
 Downstream 4xx responses (except 408/425/429) dead-letter immediately and do not
 trip the circuit breaker. `Retry-After` headers on 429/503 are honored. Delivery
 errors never leak downstream or Telegram URLs.
@@ -53,10 +55,12 @@ curl localhost:8080/readyz   # readiness: also checks the outbox database
 
 ## Admin API
 
-Guarded by the `[admin]` token as a bearer token (must be at least 32 characters).
-The routes are not registered at all when `[admin]` is absent. If `[admin] listen`
-is specified, these routes are served exclusively on that socket address and are
-absent from the public listener.
+Guarded by the `[admin]` token as a bearer token (must be at least 32 printable
+non-whitespace ASCII characters). The routes are not registered at all when
+`[admin]` is absent. If `[admin] listen` is specified, these routes are served
+exclusively on that socket address and are absent from the public listener (note:
+when `[tls]` is enabled, `admin.listen` also serves HTTPS using the configured
+TLS certificate).
 
 ```toml
 [admin]

@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- `UpdateKind::EditedBusinessMessage` support in `telegram::envelope` and
+  `poll_answer.voter_chat` fallback for channel/anonymous poll votes.
+- Zero-DOM streaming parser `telegram::envelope_from_str`, used on webhook
+  ingress to validate JSON and extract routing fields without allocating an
+  intermediate `serde_json::Value`.
+- `Store::exists` covering-index duplicate check on webhook ingress (avoids
+  reading up to 1 MiB payloads just to test existence).
+- `migrations/003_indexes.sql` adding status-leading SQLite indexes
+  (`(status, id DESC)` and `(status, created_at)`) for in-flight sweeps,
+  pending-count gauges, admin listings, and hourly pruning.
+- `benches/gateway.rs` reproducible performance benchmark (`cargo bench`)
+  covering JSON envelope parsing, SQLite outbox queries at 50k rows, and
+  end-to-end webhook ingress.
+- `telegateway::ensure_crypto_provider()` helper to install the `aws-lc-rs`
+  crypto provider for library callers and tests.
+- `Store::open_with_max_attempts`, `Store::reset_in_flight_with_max_attempts`,
+  `Store::wake_oldest_pending_excluding`,
+  `in_flight_sweeper_with_max_attempts`, `Dispatcher::bot_id`, and
+  `routes::admin::require_admin_auth` middleware.
+
+### Changed
+
+- **Breaking:** `AppState::bots` changed from `Arc<Vec<BotConfig>>` to
+  `Arc<HashMap<String, BotConfig>>` for O(1) lookups without per-request
+  `BotConfig` cloning.
+- **Breaking:** `UpdateKind` added `EditedBusinessMessage`; exhaustive
+  `match` expressions on `UpdateKind` in library callers must handle it.
+- **Breaking:** Switched `rustls` crypto provider from `ring` to `aws-lc-rs`
+  (post-quantum TLS support) and `reqwest` to
+  `rustls-tls-webpki-roots-no-provider`; library callers constructing their
+  own `reqwest::Client` must install a `rustls` crypto provider (e.g., via
+  `telegateway::ensure_crypto_provider()`).
+- Stricter `admin.token` validation: requires at least 32 printable
+  non-whitespace ASCII characters.
+- Batched `Store::prune` deletes (1,000 rows per batch) and raised SQLite
+  pool headroom (`max_connections = 16`, `acquire_timeout = 5s`).
+- Concurrent webhook auto-registration across bots (bounded to 8 in flight).
+- Trimmed unused `tokio` and `tower` Cargo features, expanded `.dockerignore`,
+  and synced `ARCHITECTURE.md`, `README.md`, and `docs/API.md`.
+
+### Fixed
+
+- Spawn main and admin HTTP/HTTPS servers as tasks so `tokio::select!` no
+  longer drops them before `shutdown_tx` triggers graceful drain; cancel
+  `auto_register` and `SIGHUP` tasks on shutdown and run blocking OTel
+  shutdown on `spawn_blocking`.
+- Keep `/healthz` and `/readyz` outside `LoadShedLayer`,
+  `ConcurrencyLimitLayer`, and `RequestBodyLimitLayer` so orchestrator probes
+  stay responsive during webhook traffic bursts.
+- Prevent concurrent in-flight failures (`delivery_concurrency > 1`) from
+  doubling circuit-breaker cooldown while the breaker is already within its
+  open window.
+- Dead-letter stale `in_flight` rows that have already reached `max_attempts`
+  during startup and sweeper recovery, and guard `Store::requeue` with
+  `status = 'in_flight'`.
+- Preserve jitter at the 1-hour backoff ceiling in
+  `Store::mark_failed_with_min_delay`.
+- Stop waking the dispatcher on incoming webhooks while the circuit breaker
+  is open; record latency and delivery logs on successful probes; wake at
+  most one other backed-off row when a 4xx probe closes the breaker (avoiding
+  attempt-burning across the full backlog if normal requests still fail);
+  defer the first janitor prune by 5 minutes and use
+  `MissedTickBehavior::Delay` on periodic timers.
+- Enforce admin bearer-token authentication in middleware before
+  `Query<ListQuery>` runs so unauthenticated invalid query strings return
+  `401` instead of `400`.
+- Reject missing `bot_token` in `register::register_bot` and treat non-JSON
+  3xx/4xx Telegram API responses as non-retryable `RegisterError::Refused`.
+- Record `bot_id` on webhook tracing spans only after verifying the bot
+  exists, include `bot_id` in dispatcher supervisor labels, warn if
+  `outbox.in_flight_max_age_secs <= 25`, and warn if global OTel metrics were
+  already initialized.
+
+### Security
+
+- Redact `downstream_url` userinfo, path, and query string in
+  `BotConfig::Debug`.
+- Update `serde_json` (1.0.157, resolving RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, RUSTSEC-2026-0659), `sqlx` (0.9.1 / `libsqlite3-sys`
+  0.40.0, resolving RUSTSEC-2026-0459 and removing `.cargo/audit.toml`),
+  `tokio` (1.54.2, resolving RUSTSEC-2026-0386), `rustix` (1.1.6, resolving
+  RUSTSEC-2026-0486), and remaining semver-compatible dependencies.
+
 ## [0.1.5] - 2026-11-24
 
 ### Changed
@@ -151,7 +238,10 @@ First release.
 - `.gitignore` only ignores the root `config.toml`, so
   `example/config.toml` is committed.
 
-[Unreleased]: https://github.com/rezhajulio/telegateway/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/rezhajulio/telegateway/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rezhajulio/telegateway/releases/tag/v0.2.0
+[0.1.5]: https://github.com/rezhajulio/telegateway/releases/tag/v0.1.5
+[0.1.4]: https://github.com/rezhajulio/telegateway/releases/tag/v0.1.4
 [0.1.3]: https://github.com/rezhajulio/telegateway/releases/tag/v0.1.3
 [0.1.2]: https://github.com/rezhajulio/telegateway/releases/tag/v0.1.2
 [0.1.1]: https://github.com/rezhajulio/telegateway/releases/tag/v0.1.1

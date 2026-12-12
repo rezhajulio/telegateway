@@ -159,6 +159,11 @@ impl Dispatcher {
         }
     }
 
+    /// The bot id this dispatcher serves.
+    pub fn bot_id(&self) -> &str {
+        &self.inner.bot.id
+    }
+
     /// Set bounded delivery concurrency. Clamped to at least 1.
     pub fn with_concurrency(mut self, n: usize) -> Self {
         self.concurrency = n.max(1);
@@ -333,11 +338,12 @@ impl Dispatcher {
                     }
                 }
                 Decision::Deny { retry_after } => {
+                    // Incoming webhooks cannot close an open breaker; sleep
+                    // until the cooldown elapses or shutdown is requested.
                     tokio::select! {
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() { break; }
                         }
-                        () = self.inner.notify.notified() => {},
                         () = tokio::time::sleep(retry_after) => {},
                     }
                 }
@@ -398,6 +404,61 @@ impl DispatcherInner {
         );
     }
 
+    async fn record_transient_failure(
+        &self,
+        row: &OutboxRow,
+        error: &DeliveryError,
+        context: &'static str,
+    ) {
+        let err_str = error.to_string();
+        let metrics = crate::otel::metrics();
+        let attrs = crate::otel::bot_attrs(&self.bot.id);
+        self.lock_breaker().on_failure(Instant::now());
+        self.record_breaker_state();
+        metrics.updates_failed.add(1, &attrs);
+        let min_delay = match error {
+            DeliveryError::Status {
+                status,
+                retry_after,
+            } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || *status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+            {
+                *retry_after
+            }
+            _ => None,
+        };
+        match self
+            .store
+            .mark_failed_with_min_delay(row.id, &err_str, self.max_attempts, min_delay)
+            .await
+        {
+            Ok(Some(delay)) => tracing::warn!(
+                bot_id = %self.bot.id,
+                update_id = row.update_id,
+                attempt = row.attempts,
+                retry_in_secs = delay.as_secs(),
+                error = %err_str,
+                "{context} failed, retrying"
+            ),
+            Ok(None) => {
+                metrics.updates_dead_lettered.add(1, &attrs);
+                tracing::warn!(
+                    bot_id = %self.bot.id,
+                    update_id = row.update_id,
+                    attempts = row.attempts,
+                    error = %err_str,
+                    "{context} failed, dead-lettered"
+                );
+            }
+            Err(e) => tracing::error!(
+                bot_id = %self.bot.id,
+                update_id = row.update_id,
+                error = %e,
+                "failed to record {context} failure"
+            ),
+        }
+    }
+
     #[tracing::instrument(
         name = "outbox.deliver",
         skip(self, row),
@@ -425,8 +486,8 @@ impl DispatcherInner {
                 true
             }
             Err(error) => {
-                let err_str = error.to_string();
                 if is_permanent(&error) {
+                    let err_str = error.to_string();
                     metrics.updates_failed.add(1, &attrs);
                     metrics.updates_dead_lettered.add(1, &attrs);
                     if let Err(e) = self.store.mark_dead(row.id, &err_str).await {
@@ -444,50 +505,7 @@ impl DispatcherInner {
                         "permanent delivery failure, dead-lettered"
                     );
                 } else {
-                    self.lock_breaker().on_failure(Instant::now());
-                    self.record_breaker_state();
-                    metrics.updates_failed.add(1, &attrs);
-                    let min_delay = match &error {
-                        DeliveryError::Status {
-                            status,
-                            retry_after,
-                        } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                            || *status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
-                        {
-                            *retry_after
-                        }
-                        _ => None,
-                    };
-                    match self
-                        .store
-                        .mark_failed_with_min_delay(row.id, &err_str, self.max_attempts, min_delay)
-                        .await
-                    {
-                        Ok(Some(delay)) => tracing::warn!(
-                            bot_id = %self.bot.id,
-                            update_id = row.update_id,
-                            attempt = row.attempts,
-                            retry_in_secs = delay.as_secs(),
-                            error = %err_str,
-                            "delivery failed, retrying"
-                        ),
-                        Ok(None) => {
-                            metrics.updates_dead_lettered.add(1, &attrs);
-                            tracing::warn!(
-                                bot_id = %self.bot.id,
-                                update_id = row.update_id,
-                                attempts = row.attempts,
-                                error = %err_str,
-                                "delivery failed, dead-lettered"
-                            );
-                        }
-                        Err(e) => tracing::error!(
-                            bot_id = %self.bot.id,
-                            update_id = row.update_id,
-                            error = %e,
-                            "failed to record delivery failure"
-                        ),
-                    }
+                    self.record_transient_failure(row, &error, "delivery").await;
                 }
                 false
             }
@@ -534,6 +552,7 @@ impl DispatcherInner {
             update_id = row.update_id,
             "circuit breaker probe"
         );
+        let started = Instant::now();
         let metrics = crate::otel::metrics();
         let attrs = crate::otel::bot_attrs(&self.bot.id);
         match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
@@ -541,7 +560,17 @@ impl DispatcherInner {
                 self.lock_breaker().on_success();
                 self.record_breaker_state();
                 metrics.updates_delivered.add(1, &attrs);
+                metrics
+                    .delivery_latency_ms
+                    .record(started.elapsed().as_millis() as f64, &attrs);
                 self.mark_delivered_with_retry(row.id, row.update_id).await;
+                tracing::info!(
+                    bot_id = %self.bot.id,
+                    update_id = row.update_id,
+                    latency_ms = started.elapsed().as_millis(),
+                    probe = true,
+                    "update delivered"
+                );
                 if let Err(e) = self.store.wake_pending(&self.bot.id).await {
                     tracing::error!(
                         bot_id = %self.bot.id,
@@ -552,18 +581,19 @@ impl DispatcherInner {
                 self.notify.notify_one();
             }
             Err(error) => {
-                let err_str = error.to_string();
                 if is_permanent(&error) {
                     // A 4xx answer proves the endpoint is reachable, so close
                     // the breaker instead of leaving it half-open: there each
                     // probe would consume and dead-letter the next row at HTTP
                     // round-trip speed. The row goes back to the queue, where
-                    // normal delivery decides its fate (a permanent status
-                    // still dead-letters it), so one rejected payload cannot
-                    // wedge recovery.
+                    // normal delivery decides its fate (and records failure /
+                    // dead-letter metrics once). Wake at most one other
+                    // backed-off row rather than the whole queue so recovery
+                    // is not wedged, while preserving backoff on remaining
+                    // rows if normal deliveries are still failing.
+                    let err_str = error.to_string();
                     self.lock_breaker().on_success();
                     self.record_breaker_state();
-                    metrics.updates_failed.add(1, &attrs);
                     if let Err(e) = self.store.requeue(&[row.id]).await {
                         tracing::error!(
                             bot_id = %self.bot.id,
@@ -572,6 +602,18 @@ impl DispatcherInner {
                             "failed to requeue the probe row after a permanent error"
                         );
                     }
+                    if let Err(e) = self
+                        .store
+                        .wake_oldest_pending_excluding(&self.bot.id, row.id)
+                        .await
+                    {
+                        tracing::error!(
+                            bot_id = %self.bot.id,
+                            error = %e,
+                            "failed to wake next pending row after permanent-error probe"
+                        );
+                    }
+                    self.notify.notify_one();
                     tracing::warn!(
                         bot_id = %self.bot.id,
                         update_id = row.update_id,
@@ -580,52 +622,8 @@ impl DispatcherInner {
                     );
                     return false;
                 }
-                self.lock_breaker().on_failure(Instant::now());
-                self.record_breaker_state();
-                metrics.updates_failed.add(1, &attrs);
-                let min_delay = match &error {
-                    DeliveryError::Status {
-                        status,
-                        retry_after,
-                    } if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || *status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
-                    {
-                        *retry_after
-                    }
-                    _ => None,
-                };
-                match self
-                    .store
-                    .mark_failed_with_min_delay(row.id, &err_str, self.max_attempts, min_delay)
-                    .await
-                {
-                    Ok(Some(delay)) => tracing::warn!(
-                        bot_id = %self.bot.id,
-                        update_id = row.update_id,
-                        attempt = row.attempts,
-                        retry_in_secs = delay.as_secs(),
-                        error = %err_str,
-                        "probe delivery failed, retrying"
-                    ),
-                    Ok(None) => {
-                        metrics.updates_dead_lettered.add(1, &attrs);
-                        tracing::warn!(
-                            bot_id = %self.bot.id,
-                            update_id = row.update_id,
-                            attempts = row.attempts,
-                            error = %err_str,
-                            "probe delivery failed, dead-lettered"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            bot_id = %self.bot.id,
-                            update_id = row.update_id,
-                            error = %e,
-                            "failed to record probe delivery failure"
-                        );
-                    }
-                }
+                self.record_transient_failure(&row, &error, "probe delivery")
+                    .await;
             }
         }
         true
@@ -636,15 +634,39 @@ impl DispatcherInner {
 /// back to `pending`. A row whose delivery task died, or whose
 /// `mark_delivered` gave up on a wedged database, would otherwise stay
 /// `in_flight` forever and head-of-line block later updates in its chat.
-/// Attempt counts are preserved, so a crash-looping row still dead-letters.
 /// Exits gracefully when shutdown is signaled.
 pub async fn in_flight_sweeper(
     store: Store,
     sweep_interval: Duration,
     max_age: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    in_flight_sweeper_inner(store, sweep_interval, max_age, None, shutdown).await;
+}
+
+/// Like [`in_flight_sweeper`], but dead-letters stale `in_flight` rows whose
+/// attempt count has already reached `max_attempts` so crash-looping rows
+/// cannot cycle indefinitely.
+pub async fn in_flight_sweeper_with_max_attempts(
+    store: Store,
+    sweep_interval: Duration,
+    max_age: Duration,
+    max_attempts: u32,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    in_flight_sweeper_inner(store, sweep_interval, max_age, Some(max_attempts), shutdown).await;
+}
+
+async fn in_flight_sweeper_inner(
+    store: Store,
+    sweep_interval: Duration,
+    max_age: Duration,
+    max_attempts: Option<u32>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(sweep_interval.max(Duration::from_secs(1)));
+    let period = sweep_interval.max(Duration::from_secs(1));
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if *shutdown.borrow() {
             break;
@@ -658,7 +680,10 @@ pub async fn in_flight_sweeper(
         if *shutdown.borrow() {
             break;
         }
-        if let Err(e) = store.reset_in_flight(Some(max_age)).await {
+        if let Err(e) = store
+            .reset_in_flight_with_max_attempts(Some(max_age), max_attempts)
+            .await
+        {
             tracing::error!(error = %e, "outbox in-flight sweep failed");
         }
     }
@@ -673,7 +698,13 @@ pub async fn janitor(
     max_dead_per_bot: u64,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    // Defer the first prune by 5 minutes to avoid a startup write-lock spike
+    // while still pruning promptly in deployments with frequent restarts.
+    let initial_delay = Duration::from_secs(300);
+    let period = Duration::from_secs(3600);
+    let mut interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if *shutdown.borrow() {
             break;

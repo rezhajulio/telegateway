@@ -22,7 +22,8 @@ listen = "127.0.0.1:8080"
 # max_cooldown_secs = 600
 
 # Admin API: guards the /outbox listing and /outbox/replay routes.
-# The routes are not registered without this section. Token must be at least 32 chars.
+# The routes are not registered without this section. Token must be at least
+# 32 printable non-whitespace ASCII characters.
 # [admin]
 # token = "change-me-to-a-long-random-value-at-least-32-chars"
 # Optional: serve admin routes on a separate socket address. When set, admin

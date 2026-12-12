@@ -40,6 +40,11 @@ fn test_bot(downstream_url: String) -> BotConfig {
     }
 }
 
+fn test_http_client() -> reqwest::Client {
+    telegateway::ensure_crypto_provider();
+    reqwest::Client::new()
+}
+
 fn dispatcher_with_breaker(
     store: Store,
     bot: BotConfig,
@@ -49,7 +54,7 @@ fn dispatcher_with_breaker(
 ) -> Dispatcher {
     Dispatcher::new(
         store,
-        reqwest::Client::new(),
+        test_http_client(),
         bot.clone(),
         max_attempts,
         Duration::from_millis(50),
@@ -482,7 +487,7 @@ async fn probe_permanent_error_closes_breaker_without_dead_lettering() {
     breaker.on_failure(Instant::now());
     let d = Dispatcher::new(
         store.clone(),
-        reqwest::Client::new(),
+        test_http_client(),
         test_bot(format!("http://{addr}/webhook")),
         5,
         Duration::from_millis(50),
@@ -509,6 +514,77 @@ async fn probe_permanent_error_closes_breaker_without_dead_lettering() {
     assert_eq!(d.drain_once().await, 1);
     assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn probe_permanent_error_wakes_only_one_other_backed_off_row() {
+    let router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(|body: String| async move {
+            if body.contains("bad") {
+                axum::http::StatusCode::BAD_REQUEST
+            } else {
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let db = TestDb::new();
+    let store = Store::open(db.path()).await.unwrap();
+    store
+        .insert("demo", 1, Some(1), r#"{"bad":true}"#)
+        .await
+        .unwrap();
+    store
+        .insert("demo", 2, Some(2), r#"{"good":1}"#)
+        .await
+        .unwrap();
+    store
+        .insert("demo", 3, Some(3), r#"{"good":2}"#)
+        .await
+        .unwrap();
+
+    // Back off rows 2 and 3 as if they previously failed during the outage.
+    let claimed = store.claim_due("demo", 3).await.unwrap();
+    store.requeue(&[claimed[0].id]).await.unwrap();
+    store.mark_failed(claimed[1].id, "down", 5).await.unwrap();
+    store.mark_failed(claimed[2].id, "down", 5).await.unwrap();
+
+    let mut breaker = CircuitBreaker::new(
+        "demo".to_owned(),
+        1,
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+    );
+    breaker.on_failure(Instant::now());
+    let d = Dispatcher::new(
+        store.clone(),
+        test_http_client(),
+        test_bot(format!("http://{addr}/webhook")),
+        5,
+        Duration::from_millis(50),
+        Arc::new(Notify::new()),
+        breaker,
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(d.decide(), Decision::Probe);
+
+    // Probe hits row 1 (400): breaker closes and wakes only row 2, keeping
+    // row 3's backoff intact so a still-failing downstream cannot burn
+    // attempts across the entire queue.
+    assert!(!d.probe().await);
+    assert_eq!(d.decide(), Decision::Allow);
+
+    // Next drain dead-letters row 1 and delivers row 2; row 3 stays backed off.
+    assert_eq!(d.drain_once().await, 2);
+    assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
+    assert_eq!(store.status_of("demo", 2).await.unwrap(), "delivered");
+    assert_eq!(store.status_of("demo", 3).await.unwrap(), "pending");
 }
 
 #[tokio::test]
@@ -730,7 +806,7 @@ async fn transient_500_retries_and_trips_breaker() {
 async fn transport_error_does_not_contain_downstream_url() {
     let secret_url = "http://bot-secret-token:pass@127.0.0.1:1/private";
     let bot = test_bot(secret_url.to_owned());
-    let client = reqwest::Client::new();
+    let client = test_http_client();
     let err = deliver_payload(&client, &bot, 1, "{}").await.unwrap_err();
     let err_msg = err.to_string();
     assert!(
