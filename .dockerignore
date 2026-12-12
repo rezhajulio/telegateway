@@ -11,3 +11,4 @@ lcov.info
 docs/
 example/
 tests/
+benches/

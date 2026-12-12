@@ -19,6 +19,11 @@ path = "src/main.rs"
 name = "telegateway"
 path = "src/lib.rs"
 
+[[bench]]
+name = "gateway"
+harness = false
+test = false
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
