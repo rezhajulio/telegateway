@@ -30,7 +30,7 @@ $EDITOR config.toml
 
 ```sh
 ./telegateway --config config.toml
-# {"level":"INFO","fields":{"addr":"127.0.0.1:8080","bots":1},"message":"telegateway listening"}
+# {"level":"INFO","fields":{"addr":"127.0.0.1:8080","server":"main","message":"listening (http)"}}
 ```
 
 3. Let the gateway register the webhooks itself. Add to `config.toml`:
@@ -78,9 +78,10 @@ and secret before parsing the body, storing and forwarding the exact raw
 bytes Telegram sent without re-serialization. Rate limiting keys on the chat
 or, when absent, the sending user; duplicate updates are checked before quota
 is consumed, and limiter state is pruned hourly. Forwarded requests carry
-`X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery ordering is
-at-least-once, per-bot sequential, best-effort (retries can reorder); downstream
-bots must deduplicate on `update_id`. Dedupe window equals delivered-row
+`X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery is
+at-least-once and preserves per-chat order (with configurable
+`outbox.delivery_concurrency` across different chats); downstream bots must
+deduplicate on `update_id`. Dedupe window equals delivered-row
 retention: rows are pruned after `outbox.delivered_retention_days` (default `7`),
 so redeliveries of older updates are re-processed — at-least-once semantics.
 
@@ -170,8 +171,9 @@ cert_path = "/etc/telegateway/fullchain.pem"
 key_path = "/etc/telegateway/privkey.pem"
 ```
 
-With `[tls]` present, `listen` serves HTTPS instead of plain HTTP. Without
-it, the gateway speaks plain HTTP and expects TLS to be terminated upstream.
+With `[tls]` present, `listen` (and `admin.listen`, if configured) serves HTTPS
+instead of plain HTTP. Without it, the gateway speaks plain HTTP and expects
+TLS to be terminated upstream.
 Certificate issuance and renewal stay your job (certbot, Caddy, your CA);
 send `SIGHUP` to reload certificates without dropping connections.
 ## Install from source
@@ -230,12 +232,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the design: component breakdown, desi
 `example/` has three echo bots (Python, Go, Rust) and one gateway config
 routing to all three. See [example/README.md](example/README.md).
 
-## Roadmap
+## Features
 
-- Durable outbox: persist accepted updates and deliver asynchronously with retries and a dead-letter trail.
-- Replay API: re-deliver a past update to a bot for debugging.
-- OpenTelemetry export for traces and metrics.
-- Circuit breaker per downstream bot.
+- Durable SQLite outbox: persist accepted updates and deliver asynchronously with retries, per-chat ordering, and a dead-letter trail.
+- Admin & Replay API: inspect outbox rows and synchronously re-deliver past or ad-hoc updates for debugging.
+- OpenTelemetry export for traces (W3C `traceparent`) and per-bot metrics.
+- Per-bot circuit breaker with half-open recovery probing.
 
 ## License
 

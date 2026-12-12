@@ -3,3 +3,11 @@ target/
 .gitignore
 Dockerfile
 .dockerignore
+config.toml
+*.db
+*.db-wal
+*.db-shm
+lcov.info
+docs/
+example/
+tests/
