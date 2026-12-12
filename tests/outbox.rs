@@ -40,6 +40,11 @@ fn test_bot(downstream_url: String) -> BotConfig {
     }
 }
 
+fn test_http_client() -> reqwest::Client {
+    telegateway::ensure_crypto_provider();
+    reqwest::Client::new()
+}
+
 fn dispatcher_with_breaker(
     store: Store,
     bot: BotConfig,
@@ -49,7 +54,7 @@ fn dispatcher_with_breaker(
 ) -> Dispatcher {
     Dispatcher::new(
         store,
-        reqwest::Client::new(),
+        test_http_client(),
         bot.clone(),
         max_attempts,
         Duration::from_millis(50),
@@ -482,7 +487,7 @@ async fn probe_permanent_error_closes_breaker_without_dead_lettering() {
     breaker.on_failure(Instant::now());
     let d = Dispatcher::new(
         store.clone(),
-        reqwest::Client::new(),
+        test_http_client(),
         test_bot(format!("http://{addr}/webhook")),
         5,
         Duration::from_millis(50),
@@ -554,7 +559,7 @@ async fn probe_permanent_error_wakes_other_backed_off_rows() {
     breaker.on_failure(Instant::now());
     let d = Dispatcher::new(
         store.clone(),
-        reqwest::Client::new(),
+        test_http_client(),
         test_bot(format!("http://{addr}/webhook")),
         5,
         Duration::from_millis(50),
@@ -794,7 +799,7 @@ async fn transient_500_retries_and_trips_breaker() {
 async fn transport_error_does_not_contain_downstream_url() {
     let secret_url = "http://bot-secret-token:pass@127.0.0.1:1/private";
     let bot = test_bot(secret_url.to_owned());
-    let client = reqwest::Client::new();
+    let client = test_http_client();
     let err = deliver_payload(&client, &bot, 1, "{}").await.unwrap_err();
     let err_msg = err.to_string();
     assert!(

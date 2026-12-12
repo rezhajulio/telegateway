@@ -16,6 +16,7 @@ pub const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
 /// Build a hardened HTTP client for Telegram Bot API calls.
 pub fn default_client() -> reqwest::Client {
+    crate::ensure_crypto_provider();
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))

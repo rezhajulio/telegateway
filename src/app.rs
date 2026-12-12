@@ -64,6 +64,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
     let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
         .await
         .context("failed to open outbox database")?;
+    crate::ensure_crypto_provider();
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))

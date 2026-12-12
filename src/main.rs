@@ -26,12 +26,8 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Install rustls ring crypto provider early before any TLS use.
-    // `ring` is kept intentionally (rustls 0.23.49+ marks it deprecated in favor
-    // of aws-lc-rs) to stay consistent with reqwest 0.12 and avoid CMake/C++
-    // build dependencies in release builds.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install rustls aws-lc-rs crypto provider early before any TLS use.
+    telegateway::ensure_crypto_provider();
 
     let cli = Cli::parse();
 

@@ -151,6 +151,8 @@ pub fn init(config: Option<&OtelConfig>) -> anyhow::Result<Otel> {
         });
     };
 
+    crate::ensure_crypto_provider();
+
     let resource = Resource::builder()
         .with_service_name(cfg.service_name.clone())
         .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
