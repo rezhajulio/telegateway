@@ -243,11 +243,13 @@ async fn main() {
         pool.close().await;
     }
 
-    // Warmup page cache
-    let _ = store
+    // Warmup page cache (seeded in_flight rows have next_attempt_at = i64::MAX / 2,
+    // so none are stale and all 5 remain in_flight across the timed sweep iterations).
+    let warmup_requeued = store
         .reset_in_flight(Some(Duration::from_secs(600)))
         .await
         .unwrap();
+    assert_eq!(warmup_requeued, 0);
     let _ = store.pending_counts().await.unwrap();
     let _ = store.list("dead", None, 50).await.unwrap();
     let _ = store.exists("bot-24", 999_999).await.unwrap();
@@ -267,7 +269,7 @@ async fn main() {
     }
     times.sort();
     println!(
-        "  reset_in_flight (60s):   p50={:.1} us  p95={:.1} us",
+        "  reset_in_flight (max_age=600s, 5 active): p50={:.1} us  p95={:.1} us",
         percentile(&times, 0.5),
         percentile(&times, 0.95),
     );
@@ -280,7 +282,7 @@ async fn main() {
     }
     times.sort();
     println!(
-        "  pending_counts (60s):    p50={:.1} us  p95={:.1} us",
+        "  pending_counts (50 pending):              p50={:.1} us  p95={:.1} us",
         percentile(&times, 0.5),
         percentile(&times, 0.95),
     );
