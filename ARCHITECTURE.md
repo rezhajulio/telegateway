@@ -142,7 +142,7 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   `outbox.delivered_retention_days` (default 7) and dead letters after
   30 days or beyond `outbox.max_dead_letters` per bot (oldest first). The schema enforces a status CHECK constraint and has an
   index tuned for atomic claims.
-- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried or dead-lettered), with no ordering across chats. Delivery concurrency defaults to 1 (pure sequential delivery); when configured higher, updates for different chats are delivered concurrently up to `outbox.delivery_concurrency`, while updates for the same chat remain strictly sequential in outbox insertion (`id`) order. Downstream must deduplicate on `update_id`.
+- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried or dead-lettered), with no ordering across chats. Delivery concurrency defaults to 1 (at most one delivery in flight at a time, draining claimed rows one chat group at a time — per-chat order is preserved, not global `update_id` order across chats); when configured higher, updates for different chats are delivered concurrently up to `outbox.delivery_concurrency`, while updates for the same chat remain strictly sequential in outbox insertion (`id`) order. Downstream must deduplicate on `update_id`.
 One crate, one binary.
 
 ## 7. Design patterns

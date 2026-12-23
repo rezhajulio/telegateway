@@ -435,33 +435,26 @@ async fn permanent_4xx_dead_letter_does_not_requeue_later_rows_in_same_chat() {
 
 #[tokio::test]
 async fn high_concurrency_exceeds_default_32_claim_limit() {
-    // 48 distinct chats with concurrency=48: assert the downstream server
-    // observes >32 (specifically all 48) deliveries in flight simultaneously,
-    // without relying on wall-clock timing.
+    // 48 distinct chats with concurrency=48: a 48-party Barrier can only
+    // release when all 48 deliveries are in flight simultaneously, proving
+    // `claim_limit` scaled above the default 32 without any clock or waiter race.
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let all_arrived = Arc::new(tokio::sync::Notify::new());
+    let barrier = Arc::new(tokio::sync::Barrier::new(48));
 
     let in_flight_h = Arc::clone(&in_flight);
     let max_in_flight_h = Arc::clone(&max_in_flight);
-    let all_arrived_h = Arc::clone(&all_arrived);
+    let barrier_h = Arc::clone(&barrier);
     let app = axum::Router::new().route(
         "/webhook",
         axum::routing::post(move |_body: String| {
             let in_flight = Arc::clone(&in_flight_h);
             let max_in_flight = Arc::clone(&max_in_flight_h);
-            let all_arrived = Arc::clone(&all_arrived_h);
+            let barrier = Arc::clone(&barrier_h);
             async move {
                 let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 max_in_flight.fetch_max(current, Ordering::SeqCst);
-                if current >= 48 {
-                    all_arrived.notify_waiters();
-                } else {
-                    let notified = all_arrived.notified();
-                    if in_flight.load(Ordering::SeqCst) < 48 {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
-                    }
-                }
+                barrier.wait().await;
                 in_flight.fetch_sub(1, Ordering::SeqCst);
                 axum::http::StatusCode::OK
             }
@@ -485,7 +478,10 @@ async fn high_concurrency_exceeds_default_32_claim_limit() {
     }
 
     let d = dispatcher(store.clone(), test_bot(downstream), 48);
-    assert_eq!(d.drain_once().await, 48);
+    let handled = tokio::time::timeout(Duration::from_secs(5), d.drain_once())
+        .await
+        .expect("timed out waiting for 48 concurrent deliveries; claim_limit did not scale");
+    assert_eq!(handled, 48);
 
     let peak = max_in_flight.load(Ordering::SeqCst);
     assert_eq!(

@@ -154,9 +154,9 @@ pub async fn replay(State(state): State<AppState>, body: Bytes) -> Response {
     );
     match deliver_payload(&state.http, bot, update_id, &payload).await {
         Ok(status) => {
-            crate::otel::metrics()
-                .updates_replayed
-                .add(1, &state.metrics_attrs(&bot.id));
+            if let Some(attrs) = state.bot_attrs(&bot.id) {
+                crate::otel::metrics().updates_replayed.add(1, attrs);
+            }
             (
                 StatusCode::OK,
                 Json(ReplayResponse {

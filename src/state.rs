@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Shared handler state. Lives apart from `app` and `routes` so both can
 //! depend on it without depending on each other.
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use opentelemetry::KeyValue;
 use tokio::sync::Notify;
@@ -40,14 +40,5 @@ impl AppState {
     /// Look up precomputed OpenTelemetry attributes for a bot id.
     pub fn bot_attrs(&self, id: &str) -> Option<&[KeyValue; 1]> {
         self.bot_attrs.get(id)
-    }
-
-    /// Return the precomputed OpenTelemetry attributes for `id`, falling back
-    /// to constructing them if `bot_attrs` was populated externally without `id`.
-    pub(crate) fn metrics_attrs<'a>(&'a self, id: &str) -> Cow<'a, [KeyValue]> {
-        match self.bot_attrs.get(id) {
-            Some(attrs) => Cow::Borrowed(attrs.as_slice()),
-            None => Cow::Owned(crate::otel::bot_attrs(id).to_vec()),
-        }
     }
 }

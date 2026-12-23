@@ -628,56 +628,54 @@ rate_limit_per_minute = 30
 
     #[test]
     fn rejects_unknown_config_fields() {
-        let top_typo = format!("listne = \"127.0.0.1:8080\"\n{}", valid_toml());
-        assert!(matches!(
-            load_from_str(&top_typo),
-            Err(ConfigError::Parse(_))
-        ));
+        let cases = [
+            (
+                "listne",
+                format!("listne = \"127.0.0.1:8080\"\n{}", valid_toml()),
+            ),
+            (
+                "rate_limt_per_minute",
+                format!("{}\nrate_limt_per_minute = 10\n", valid_toml()),
+            ),
+            (
+                "max_atempts",
+                format!("{}\n[outbox]\nmax_atempts = 5\n", valid_toml()),
+            ),
+            (
+                "extra",
+                format!(
+                    "{}\n[tls]\ncert_path = \"a\"\nkey_path = \"b\"\nextra = 1\n",
+                    valid_toml()
+                ),
+            ),
+            (
+                "cooldwn_secs",
+                format!("{}\n[circuit_breaker]\ncooldwn_secs = 30\n", valid_toml()),
+            ),
+            (
+                "listne",
+                format!(
+                    "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlistne = \"127.0.0.1:9090\"\n",
+                    valid_toml()
+                ),
+            ),
+            (
+                "servic_name",
+                format!(
+                    "{}\n[otel]\nendpoint = \"http://localhost:4318\"\nservic_name = \"gw\"\n",
+                    valid_toml()
+                ),
+            ),
+        ];
 
-        let bot_typo = format!("{}\nrate_limt_per_minute = 10\n", valid_toml());
-        assert!(matches!(
-            load_from_str(&bot_typo),
-            Err(ConfigError::Parse(_))
-        ));
-
-        let outbox_typo = format!("{}\n[outbox]\nmax_atempts = 5\n", valid_toml());
-        assert!(matches!(
-            load_from_str(&outbox_typo),
-            Err(ConfigError::Parse(_))
-        ));
-
-        let tls_typo = format!(
-            "{}\n[tls]\ncert_path = \"a\"\nkey_path = \"b\"\nextra = 1\n",
-            valid_toml()
-        );
-        assert!(matches!(
-            load_from_str(&tls_typo),
-            Err(ConfigError::Parse(_))
-        ));
-
-        let breaker_typo = format!("{}\n[circuit_breaker]\ncooldwn_secs = 30\n", valid_toml());
-        assert!(matches!(
-            load_from_str(&breaker_typo),
-            Err(ConfigError::Parse(_))
-        ));
-
-        let admin_typo = format!(
-            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlistne = \"127.0.0.1:9090\"\n",
-            valid_toml()
-        );
-        assert!(matches!(
-            load_from_str(&admin_typo),
-            Err(ConfigError::Parse(_))
-        ));
-
-        let otel_typo = format!(
-            "{}\n[otel]\nendpoint = \"http://localhost:4318\"\nservic_name = \"gw\"\n",
-            valid_toml()
-        );
-        assert!(matches!(
-            load_from_str(&otel_typo),
-            Err(ConfigError::Parse(_))
-        ));
+        for (field, toml_text) in cases {
+            let err = load_from_str(&toml_text)
+                .expect_err(&format!("expected unknown field `{field}` to fail"));
+            assert!(
+                matches!(&err, ConfigError::Parse(e) if e.message().contains(&format!("unknown field `{field}`"))),
+                "unexpected error for `{field}`: {err}"
+            );
+        }
     }
 
     #[test]
