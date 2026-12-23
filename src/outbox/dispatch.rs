@@ -231,11 +231,6 @@ impl Dispatcher {
                 break;
             }
 
-            if self.concurrency == 1 {
-                done += self.drain_batch_sequential(rows, shutdown).await;
-                continue;
-            }
-
             // Partition claimed rows into chat groups preserving id order inside each group.
             // Rows with Some(chat_key) group by chat_key; None rows are each their own group.
             let mut groups: Vec<Vec<OutboxRow>> = Vec::new();
@@ -256,6 +251,31 @@ impl Dispatcher {
                         groups.push(vec![row]);
                     }
                 }
+            }
+
+            if self.concurrency == 1 {
+                let mut groups_iter = groups.into_iter();
+                while let Some(group) = groups_iter.next() {
+                    if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
+                        let ids: Vec<i64> = group
+                            .into_iter()
+                            .map(|r| r.id)
+                            .chain(groups_iter.flat_map(|g| g.into_iter().map(|r| r.id)))
+                            .collect();
+                        if !ids.is_empty()
+                            && let Err(e) = self.inner.store.requeue(&ids).await
+                        {
+                            tracing::error!(
+                                bot_id = %self.inner.bot.id,
+                                error = %e,
+                                "failed to requeue rows after breaker opened or shutdown"
+                            );
+                        }
+                        break;
+                    }
+                    done += self.inner.deliver_chat_group(group, shutdown).await;
+                }
+                continue;
             }
 
             let sem = Arc::new(tokio::sync::Semaphore::new(self.concurrency));
@@ -289,40 +309,7 @@ impl Dispatcher {
                 let shutdown = shutdown.clone();
                 set.spawn(async move {
                     let _permit = permit;
-                    let mut attempted = 0;
-                    let mut rows_iter = group.into_iter();
-                    while let Some(row) = rows_iter.next() {
-                        if *shutdown.borrow() || !matches!(inner.decide(), Decision::Allow) {
-                            let ids: Vec<i64> = std::iter::once(row.id)
-                                .chain(rows_iter.map(|r| r.id))
-                                .collect();
-                            if let Err(e) = inner.store.requeue(&ids).await {
-                                tracing::error!(
-                                    bot_id = %inner.bot.id,
-                                    error = %e,
-                                    "failed to requeue rows after breaker opened or shutdown"
-                                );
-                            }
-                            break;
-                        }
-
-                        let outcome = inner.deliver_row(&row).await;
-                        attempted += 1;
-                        if outcome == DeliveryOutcome::RetryableFailure {
-                            let ids: Vec<i64> = rows_iter.map(|r| r.id).collect();
-                            if !ids.is_empty()
-                                && let Err(e) = inner.store.requeue(&ids).await
-                            {
-                                tracing::error!(
-                                    bot_id = %inner.bot.id,
-                                    error = %e,
-                                    "failed to requeue remaining rows after failure"
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    attempted
+                    inner.deliver_chat_group(group, &shutdown).await
                 });
             }
 
@@ -336,52 +323,6 @@ impl Dispatcher {
             }
         }
         done
-    }
-
-    /// Fast path for `concurrency == 1`: deliver claimed rows sequentially in
-    /// the current task without `Semaphore`/`JoinSet` allocations, preserving
-    /// per-chat ordering when a chat hits a retryable failure.
-    async fn drain_batch_sequential(
-        &self,
-        rows: Vec<OutboxRow>,
-        shutdown: &tokio::sync::watch::Receiver<bool>,
-    ) -> usize {
-        let mut attempted = 0;
-        let mut blocked_chats: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut to_requeue: Vec<i64> = Vec::new();
-        let mut rows_iter = rows.into_iter();
-
-        while let Some(row) = rows_iter.next() {
-            if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
-                to_requeue.push(row.id);
-                to_requeue.extend(rows_iter.map(|r| r.id));
-                break;
-            }
-            if let Some(chat_key) = row.chat_key
-                && blocked_chats.contains(&chat_key)
-            {
-                to_requeue.push(row.id);
-                continue;
-            }
-            let outcome = self.inner.deliver_row(&row).await;
-            attempted += 1;
-            if outcome == DeliveryOutcome::RetryableFailure
-                && let Some(chat_key) = row.chat_key
-            {
-                blocked_chats.insert(chat_key);
-            }
-        }
-
-        if !to_requeue.is_empty()
-            && let Err(e) = self.inner.store.requeue(&to_requeue).await
-        {
-            tracing::error!(
-                bot_id = %self.inner.bot.id,
-                error = %e,
-                "failed to requeue rows after failure, breaker open, or shutdown"
-            );
-        }
-        attempted
     }
 
     /// Run one half-open circuit-breaker probe delivery, waking the oldest
@@ -453,6 +394,49 @@ impl DispatcherInner {
         crate::otel::metrics()
             .breaker_state
             .record(value, &self.bot_attrs);
+    }
+
+    /// Deliver a single chat's rows in order, requeueing remaining rows if
+    /// shutdown is requested, the breaker opens, or a retryable failure occurs.
+    async fn deliver_chat_group(
+        &self,
+        group: Vec<OutboxRow>,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> usize {
+        let mut attempted = 0;
+        let mut rows_iter = group.into_iter();
+        while let Some(row) = rows_iter.next() {
+            if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
+                let ids: Vec<i64> = std::iter::once(row.id)
+                    .chain(rows_iter.map(|r| r.id))
+                    .collect();
+                if let Err(e) = self.store.requeue(&ids).await {
+                    tracing::error!(
+                        bot_id = %self.bot.id,
+                        error = %e,
+                        "failed to requeue rows after breaker opened or shutdown"
+                    );
+                }
+                break;
+            }
+
+            let outcome = self.deliver_row(&row).await;
+            attempted += 1;
+            if outcome == DeliveryOutcome::RetryableFailure {
+                let ids: Vec<i64> = rows_iter.map(|r| r.id).collect();
+                if !ids.is_empty()
+                    && let Err(e) = self.store.requeue(&ids).await
+                {
+                    tracing::error!(
+                        bot_id = %self.bot.id,
+                        error = %e,
+                        "failed to requeue remaining rows after failure"
+                    );
+                }
+                break;
+            }
+        }
+        attempted
     }
 
     async fn mark_delivered_with_retry(&self, row_id: i64, update_id: i64) {

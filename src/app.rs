@@ -65,7 +65,8 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         tracing::warn!(
             bot_id,
             update_type,
-            "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway"
+            "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway \
+             (check for typos — Telegram silently ignores unknown update types)"
         );
     }
     let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)

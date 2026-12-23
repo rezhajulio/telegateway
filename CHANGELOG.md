@@ -32,9 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WARN` in `app::build_router` for unrecognized update types instead of
   rejecting newer Telegram Bot API update names.
 - Batched per-bot `max_dead_letters` cap pruning in `Store::prune` using the
-  `(bot_id, status, id)` index and added `PRAGMA optimize` after pruning.
-- Fast-pathed `delivery_concurrency == 1` in `Dispatcher` to run sequentially
-  in-place without per-batch `HashMap`, `Semaphore`, or `JoinSet` overhead.
+  `(bot_id, status, id)` index.
+- Fast-pathed `delivery_concurrency == 1` in `Dispatcher` to run chat groups
+  inline without `Semaphore`, `JoinSet`, or per-group task spawning while
+  sharing the same per-chat delivery logic.
 - Shared a single `reqwest::Client` via Axum `State` in `example/echo-rust`.
 - Added declarative `[lints.rust]` (`unsafe_code = "forbid"`,
   `missing_docs = "warn"`) and `[lints.clippy]` rules in `Cargo.toml`, and

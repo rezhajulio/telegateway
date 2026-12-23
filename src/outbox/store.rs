@@ -621,7 +621,6 @@ impl Store {
             }
         }
 
-        sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
         Ok(())
     }
 

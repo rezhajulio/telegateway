@@ -645,6 +645,39 @@ rate_limit_per_minute = 30
             load_from_str(&outbox_typo),
             Err(ConfigError::Parse(_))
         ));
+
+        let tls_typo = format!(
+            "{}\n[tls]\ncert_path = \"a\"\nkey_path = \"b\"\nextra = 1\n",
+            valid_toml()
+        );
+        assert!(matches!(
+            load_from_str(&tls_typo),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let breaker_typo = format!("{}\n[circuit_breaker]\ncooldwn_secs = 30\n", valid_toml());
+        assert!(matches!(
+            load_from_str(&breaker_typo),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let admin_typo = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlistne = \"127.0.0.1:9090\"\n",
+            valid_toml()
+        );
+        assert!(matches!(
+            load_from_str(&admin_typo),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let otel_typo = format!(
+            "{}\n[otel]\nendpoint = \"http://localhost:4318\"\nservic_name = \"gw\"\n",
+            valid_toml()
+        );
+        assert!(matches!(
+            load_from_str(&otel_typo),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]

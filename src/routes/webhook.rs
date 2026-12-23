@@ -142,13 +142,9 @@ pub async fn webhook_handler(
         .await
     {
         Ok(InsertOutcome::Inserted) => {
-            if let Some(attrs) = state.bot_attrs(&bot_id) {
-                crate::otel::metrics().updates_accepted.add(1, attrs);
-            } else {
-                crate::otel::metrics()
-                    .updates_accepted
-                    .add(1, &crate::otel::bot_attrs(&bot_id));
-            }
+            crate::otel::metrics()
+                .updates_accepted
+                .add(1, &state.metrics_attrs(&bot_id));
             tracing::info!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,

@@ -3,6 +3,7 @@
 //! Integration tests for bounded concurrent outbox delivery.
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use telegateway::{
@@ -434,9 +435,45 @@ async fn permanent_4xx_dead_letter_does_not_requeue_later_rows_in_same_chat() {
 
 #[tokio::test]
 async fn high_concurrency_exceeds_default_32_claim_limit() {
-    // 48 distinct chats with concurrency=48 and 150ms downstream delay:
-    // if CLAIM_LIMIT were stuck at 32, two sequential batches would take >= 300ms.
-    let (downstream, mut rx) = stub_server(Duration::from_millis(150)).await;
+    // 48 distinct chats with concurrency=48: assert the downstream server
+    // observes >32 (specifically all 48) deliveries in flight simultaneously,
+    // without relying on wall-clock timing.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let all_arrived = Arc::new(tokio::sync::Notify::new());
+
+    let in_flight_h = Arc::clone(&in_flight);
+    let max_in_flight_h = Arc::clone(&max_in_flight);
+    let all_arrived_h = Arc::clone(&all_arrived);
+    let app = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move |_body: String| {
+            let in_flight = Arc::clone(&in_flight_h);
+            let max_in_flight = Arc::clone(&max_in_flight_h);
+            let all_arrived = Arc::clone(&all_arrived_h);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                if current >= 48 {
+                    all_arrived.notify_waiters();
+                } else {
+                    let notified = all_arrived.notified();
+                    if in_flight.load(Ordering::SeqCst) < 48 {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                    }
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let downstream = format!("http://{addr}/webhook");
+
     let db = TestDb::new();
     let store = Store::open(db.path()).await.unwrap();
 
@@ -448,16 +485,11 @@ async fn high_concurrency_exceeds_default_32_claim_limit() {
     }
 
     let d = dispatcher(store.clone(), test_bot(downstream), 48);
-    let start = Instant::now();
     assert_eq!(d.drain_once().await, 48);
-    let elapsed = start.elapsed();
 
-    for _ in 0..48 {
-        rx.recv().await.unwrap();
-    }
-
-    assert!(
-        elapsed < Duration::from_millis(280),
-        "48 concurrent chats took {elapsed:?}; claim_limit did not scale above 32"
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert_eq!(
+        peak, 48,
+        "expected all 48 distinct chats in flight concurrently, observed peak={peak}"
     );
 }
