@@ -33,6 +33,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Verify single reqwest version
+        run: cargo tree --locked -p reqwest --depth 0
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 

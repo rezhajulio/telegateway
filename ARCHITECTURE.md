@@ -191,7 +191,7 @@ Bots without a token are skipped.
 - The gateway adds `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers
   downstream so bots can correlate and deduplicate (`update_id` is unique per
   bot).
-- Outbound TLS uses Rustls with bundled roots; no OpenSSL dependency.
+- Outbound TLS uses Rustls (`aws-lc-rs`) with the platform certificate verifier; no OpenSSL dependency.
 
 ## 10. Observability
 
