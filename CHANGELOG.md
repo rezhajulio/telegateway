@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Added declarative `[lints.rust]` (`unsafe_code = "forbid"`,
+  `missing_docs = "warn"`) and `[lints.clippy]` rules in `Cargo.toml`, and
+  documented `Dispatcher::probe`.
+- Excluded `example/`, `Dockerfile`, `.dockerignore`, and `.github/` from the
+  published crates.io package (`Cargo.toml` `exclude`).
+- Disabled the unused OpenTelemetry `logs` signal feature (retaining
+  `internal-logs` for export-failure diagnostics via `tracing`).
+- Added `codegen-units = 1` to `[profile.release]` (keeping `panic = "unwind"`
+  for per-task panic isolation).
+- Hardened CI with an MSRV (`1.94`) check job, `--locked` flags,
+  `cargo package --locked` verification, an amd64 Docker build check, and
+  prebuilt `cargo-audit` installation; pinned `Dockerfile` to
+  `rust:1.100-bookworm` with BuildKit cargo cache mounts.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

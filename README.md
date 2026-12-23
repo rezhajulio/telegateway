@@ -229,8 +229,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the design: component breakdown, desi
 
 ## Examples
 
-`example/` has three echo bots (Python, Go, Rust) and one gateway config
-routing to all three. See [example/README.md](example/README.md).
+The [`example/`](https://github.com/rezhajulio/telegateway/tree/main/example) directory in the GitHub repository has three echo bots (Python, Go, Rust) and one gateway config routing to all three. See [example/README.md](https://github.com/rezhajulio/telegateway/blob/main/example/README.md).
 
 ## Features
 

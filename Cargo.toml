@@ -34,9 +34,9 @@ constant_time_eq = "0.3"
 fastrand = "2"
 governor = { version = "0.10", features = ["dashmap"] }
 httpdate = "1.0"
-opentelemetry = { version = "0.32", default-features = false, features = ["metrics", "trace"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace"] }
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["rt-tokio", "metrics", "trace"] }
+opentelemetry = { version = "0.32", default-features = false, features = ["internal-logs", "metrics", "trace"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "internal-logs", "metrics", "trace"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["rt-tokio", "internal-logs", "metrics", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -47,7 +47,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util", "limit", "load-shed"] }
-tower-http = { version = "0.6", default-features = false, features = ["trace", "limit", "timeout"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "timeout"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
