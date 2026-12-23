@@ -50,9 +50,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cargo package --locked` verification, an amd64 Docker build check, and
   prebuilt `cargo-audit` installation; pinned `Dockerfile` to
   `rust:1.100-bookworm` with BuildKit cargo cache mounts.
+- **Breaking:** Upgraded `reqwest` (`0.12` → `0.13`, `rustls-no-provider`),
+  `opentelemetry` / `opentelemetry-otlp` / `opentelemetry_sdk` (`0.32` →
+  `0.33`), `tracing-opentelemetry` (`0.33` → `0.34`), `axum-server` (`0.8` →
+  `0.9`), `toml` (`0.8` → `1`, adding TOML 1.1 syntax support),
+  `constant_time_eq` (`0.3` → `0.6`), and dev-dependency `rcgen` (`0.13` →
+  `0.14` with `aws_lc_rs`, removing `ring` from compiled dependencies). Public
+  library APIs exposing `reqwest` types (`AppState::http`,
+  `outbox::deliver_payload`, `register::{default_client, register_bot,
+  register_bot_with_backoff, RegisterError::Request}`) now use `reqwest 0.13`.
+- **Breaking:** Outbound HTTPS (`api.telegram.org`, HTTPS downstreams, HTTPS
+  OTLP) now verifies certificates against the OS/platform trust store
+  (`rustls-platform-verifier`) instead of compiled-in `webpki-roots`. The
+  published Docker image installs `ca-certificates`, but bare-binary,
+  distroless, or scratch deployments must provide a system CA bundle. (The
+  platform verifier chain increases `Cargo.lock` from 311 to 348 packages.)
+- Removed the redundant direct `sqlx-sqlite` dependency (already enabled by
+  `sqlx`'s `sqlite` feature) and added a CI check ensuring only a single
+  `reqwest` version is present in the dependency graph.
 
 ### Fixed
 
+- Enable explicit `reqwest-rustls` on `opentelemetry-otlp` and unify `reqwest`
+  on `0.13`, fixing HTTPS OTLP export and eliminating duplicate `reqwest`
+  `0.12` + `0.13` builds.
 - Scale `Dispatcher` claim limit with `delivery_concurrency`
   (`(concurrency * 2).max(32)`) so configured concurrency above 32 (up to 64)
   is actually reachable.

@@ -13,7 +13,7 @@ fn self_signed_pems() -> (tempfile::TempDir, std::path::PathBuf, std::path::Path
     let cert_path = dir.path().join("cert.pem");
     let key_path = dir.path().join("key.pem");
     std::fs::write(&cert_path, certified_key.cert.pem()).unwrap();
-    std::fs::write(&key_path, certified_key.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, certified_key.signing_key.serialize_pem()).unwrap();
     (dir, cert_path, key_path)
 }
 

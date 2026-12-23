@@ -85,6 +85,51 @@ fn otel_init_with_dead_endpoint_still_succeeds() {
 }
 
 #[tokio::test]
+async fn otel_https_endpoint_initiates_tls_handshake() {
+    use tokio::io::AsyncReadExt;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u8>();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut first_byte = [0u8; 1];
+            if socket.read_exact(&mut first_byte).await.is_ok() {
+                let _ = tx.send(first_byte[0]);
+            }
+        }
+    });
+
+    let cfg = config::OtelConfig {
+        endpoint: format!("https://{addr}"),
+        service_name: "telegateway".to_owned(),
+    };
+    let mut otel = otel::init(Some(&cfg)).unwrap();
+    let layer = otel.take_tracing_layer().expect("tracing layer present");
+    let subscriber = tracing_subscriber::registry().with(layer);
+
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!("test.otlp.tls");
+        let _enter = span.enter();
+    });
+
+    // Flush the span exporter on a blocking thread so the OTLP client connects
+    // and initiates the TLS handshake. Without TLS compiled into the OTLP
+    // reqwest client, it rejects the `https` scheme before touching TCP.
+    let flush = tokio::task::spawn_blocking(move || otel.shutdown());
+    let first_byte = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .expect("timed out waiting for OTLP HTTPS connection (TLS missing?)")
+        .expect("listener failed to read first byte");
+    let _ = flush.await;
+
+    // 0x16 is the TLS record content type for Handshake (ClientHello).
+    assert_eq!(first_byte, 0x16, "expected TLS ClientHello record byte");
+}
+
+#[tokio::test]
 async fn pending_counts_groups_by_bot() {
     let file = temp_db();
     let path = file.path().to_str().unwrap();
