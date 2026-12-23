@@ -61,6 +61,13 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
              slow deliveries may be requeued and duplicated while still in flight"
         );
     }
+    for (bot_id, update_type) in config.unknown_allowed_updates() {
+        tracing::warn!(
+            bot_id,
+            update_type,
+            "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway"
+        );
+    }
     let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
         .await
         .context("failed to open outbox database")?;

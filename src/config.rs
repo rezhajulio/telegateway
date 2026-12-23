@@ -382,13 +382,6 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
                         bot.id
                     )));
                 }
-                if !KNOWN_UPDATE_TYPES.contains(&update_type.as_str()) {
-                    tracing::warn!(
-                        bot_id = %bot.id,
-                        update_type = %update_type,
-                        "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway"
-                    );
-                }
             }
         }
     }
@@ -576,6 +569,25 @@ const KNOWN_UPDATE_TYPES: &[&str] = &[
     "removed_chat_boost",
 ];
 
+impl Config {
+    /// Returns `(bot_id, update_type)` pairs for any `allowed_updates` entries
+    /// not in [`KNOWN_UPDATE_TYPES`]. Intended to be logged once a `tracing`
+    /// subscriber has been initialized.
+    pub fn unknown_allowed_updates(&self) -> Vec<(&str, &str)> {
+        let mut unknown = Vec::new();
+        for bot in &self.bots {
+            if let Some(updates) = &bot.allowed_updates {
+                for update_type in updates {
+                    if !KNOWN_UPDATE_TYPES.contains(&update_type.as_str()) {
+                        unknown.push((bot.id.as_str(), update_type.as_str()));
+                    }
+                }
+            }
+        }
+        unknown
+    }
+}
+
 fn is_valid_update_type_syntax(update_type: &str) -> bool {
     (1..=64).contains(&update_type.len())
         && update_type
@@ -652,6 +664,7 @@ allowed_updates = ["message", "chat_member"]
             config.bots[0].allowed_updates,
             Some(vec!["message".to_owned(), "chat_member".to_owned()])
         );
+        assert!(config.unknown_allowed_updates().is_empty());
     }
 
     #[test]
@@ -673,6 +686,10 @@ allowed_updates = ["message", "future_telegram_event_2"]
                 "message".to_owned(),
                 "future_telegram_event_2".to_owned()
             ])
+        );
+        assert_eq!(
+            config.unknown_allowed_updates(),
+            vec![("demo", "future_telegram_event_2")]
         );
     }
 
