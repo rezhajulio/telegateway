@@ -73,15 +73,20 @@ pub async fn webhook_handler(
     // governor has no refund, so every check that can reject an update
     // without inserting it runs first. Redeliveries already in the outbox
     // never reach `admit`, and an outbox-full 503 sheds without burning
-    // quota. Two concurrent redeliveries of the same `update_id` can still
-    // both miss `exists` and both spend a token; `INSERT OR IGNORE`
-    // keeps one row. The cap itself is enforced atomically by
-    // `insert_with_cap`, so the `pending_total` check below is only a cheap
-    // pre-filter to keep the common shed path from spending a token. An
-    // insert that loses the cap race after `admit` cannot give the token
-    // back.
-    match state.store.exists(&bot_id, envelope.update_id).await {
-        Ok(true) => {
+    // quota. Both pre-checks run in a single index-only SQLite query to
+    // minimize round-trips on the ingress hot path. Two concurrent
+    // redeliveries of the same `update_id` can still both miss `exists` and
+    // both spend a token; `INSERT ... ON CONFLICT DO NOTHING` keeps one row.
+    // The cap itself is enforced atomically by `insert_with_cap`, so the
+    // `pending_total` check below is only a cheap pre-filter to keep the
+    // common shed path from spending a token. An insert that loses the cap
+    // race after `admit` cannot give the token back.
+    match state
+        .store
+        .ingress_precheck(&bot_id, envelope.update_id)
+        .await
+    {
+        Ok(precheck) if precheck.exists => {
             tracing::debug!(
                 bot_id = %bot.id,
                 update_id = envelope.update_id,
@@ -89,25 +94,10 @@ pub async fn webhook_handler(
             );
             return (StatusCode::OK, "ok").into_response();
         }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::error!(
-                bot_id = %bot.id,
-                update_id = envelope.update_id,
-                error = %err,
-                "outbox lookup failed"
-            );
-            return (StatusCode::SERVICE_UNAVAILABLE, "outbox unavailable").into_response();
-        }
-    }
-
-    // (b) Queue cap pre-check before admission, so a shed update burns no
-    // quota. `insert_with_cap` in (d) is the authoritative, atomic cap.
-    match state.store.pending_total(&bot_id).await {
-        Ok(pending) if (pending as u64) >= state.max_pending => {
+        Ok(precheck) if (precheck.pending_total as u64) >= state.max_pending => {
             tracing::warn!(
                 bot_id = %bot_id,
-                pending,
+                pending = precheck.pending_total,
                 max_pending = state.max_pending,
                 "outbox full"
             );
@@ -116,15 +106,16 @@ pub async fn webhook_handler(
         Ok(_) => {}
         Err(err) => {
             tracing::error!(
-                bot_id = %bot_id,
+                bot_id = %bot.id,
+                update_id = envelope.update_id,
                 error = %err,
-                "outbox pending_total check failed"
+                "outbox precheck failed"
             );
             return (StatusCode::SERVICE_UNAVAILABLE, "outbox unavailable").into_response();
         }
     }
 
-    // (c) Admission policy: rate limit check for new updates. This spends a
+    // Admission policy: rate limit check for new updates. This spends a
     // token, and only the insert below can still fail (503, token stays
     // spent). The error path is rare; the cheap rejections already returned.
     if !state.policy.admit(&bot_id, envelope.chat_key) {
@@ -137,7 +128,7 @@ pub async fn webhook_handler(
         return (StatusCode::OK, "rate limited").into_response();
     }
 
-    // (d) Persist original payload bytes. The count-and-insert happens in one
+    // Persist original payload bytes. The count-and-insert happens in one
     // statement, so concurrent handlers cannot overshoot `max_pending`.
     match state
         .store
@@ -151,9 +142,13 @@ pub async fn webhook_handler(
         .await
     {
         Ok(InsertOutcome::Inserted) => {
-            crate::otel::metrics()
-                .updates_accepted
-                .add(1, &crate::otel::bot_attrs(&bot_id));
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_accepted.add(1, attrs);
+            } else {
+                crate::otel::metrics()
+                    .updates_accepted
+                    .add(1, &crate::otel::bot_attrs(&bot_id));
+            }
             tracing::info!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,

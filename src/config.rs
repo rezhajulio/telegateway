@@ -11,6 +11,7 @@ use thiserror::Error;
 
 /// Root configuration, loaded from a TOML file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Address the gateway listens on, e.g. "127.0.0.1:8080".
     #[serde(default = "default_listen")]
@@ -47,6 +48,7 @@ pub struct Config {
 
 /// Configuration for a single downstream bot.
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotConfig {
     /// Public identifier used in the webhook route: `POST /webhooks/:id`.
     pub id: String,
@@ -107,6 +109,7 @@ fn default_rate_limit() -> u32 {
 /// TLS termination with certificates you provide. For setups with a reverse
 /// proxy in front, leave this out and terminate TLS there instead.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Path to the PEM-encoded certificate chain.
     pub cert_path: String,
@@ -116,6 +119,7 @@ pub struct TlsConfig {
 
 /// Durable outbox settings.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutboxConfig {
     /// SQLite file holding the outbox. Created on first start.
     #[serde(default = "default_outbox_path")]
@@ -209,6 +213,7 @@ fn default_delivered_retention_days() -> u64 {
 
 /// Circuit breaker settings, applied per downstream bot.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Consecutive delivery failures that trip the breaker.
     #[serde(default = "default_failure_threshold")]
@@ -245,6 +250,7 @@ fn default_max_cooldown_secs() -> u64 {
 
 /// Admin API settings. The token guards the `/outbox/*` routes.
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Bearer token checked against the `Authorization` header.
     pub token: String,
@@ -265,6 +271,7 @@ impl fmt::Debug for AdminConfig {
 
 /// OpenTelemetry export settings.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OtelConfig {
     /// OTLP/HTTP collector base URL, e.g. "http://localhost:4318".
     /// Traces go to `{endpoint}/v1/traces`, metrics to `{endpoint}/v1/metrics`.
@@ -368,11 +375,19 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         }
         if let Some(updates) = &bot.allowed_updates {
             for update_type in updates {
-                if !is_valid_update_type(update_type) {
+                if !is_valid_update_type_syntax(update_type) {
                     return Err(ConfigError::Validation(format!(
-                        "bot `{}`: invalid update type in `allowed_updates`: `{update_type}`",
+                        "bot `{}`: invalid update type in `allowed_updates`: `{update_type}` \
+                         (must contain 1-64 characters matching [a-z0-9_])",
                         bot.id
                     )));
+                }
+                if !KNOWN_UPDATE_TYPES.contains(&update_type.as_str()) {
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        update_type = %update_type,
+                        "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway"
+                    );
                 }
             }
         }
@@ -561,8 +576,11 @@ const KNOWN_UPDATE_TYPES: &[&str] = &[
     "removed_chat_boost",
 ];
 
-fn is_valid_update_type(update_type: &str) -> bool {
-    KNOWN_UPDATE_TYPES.contains(&update_type)
+fn is_valid_update_type_syntax(update_type: &str) -> bool {
+    (1..=64).contains(&update_type.len())
+        && update_type
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 #[cfg(test)]
@@ -597,6 +615,27 @@ rate_limit_per_minute = 30
     }
 
     #[test]
+    fn rejects_unknown_config_fields() {
+        let top_typo = format!("listne = \"127.0.0.1:8080\"\n{}", valid_toml());
+        assert!(matches!(
+            load_from_str(&top_typo),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let bot_typo = format!("{}\nrate_limt_per_minute = 10\n", valid_toml());
+        assert!(matches!(
+            load_from_str(&bot_typo),
+            Err(ConfigError::Parse(_))
+        ));
+
+        let outbox_typo = format!("{}\n[outbox]\nmax_atempts = 5\n", valid_toml());
+        assert!(matches!(
+            load_from_str(&outbox_typo),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
     fn parses_allowed_updates_config() {
         let toml_str = r#"
 listen = "127.0.0.1:8080"
@@ -616,6 +655,28 @@ allowed_updates = ["message", "chat_member"]
     }
 
     #[test]
+    fn accepts_unknown_future_allowed_updates_with_valid_syntax() {
+        let toml_str = r#"
+listen = "127.0.0.1:8080"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+allowed_updates = ["message", "future_telegram_event_2"]
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        validate(&config).unwrap();
+        assert_eq!(
+            config.bots[0].allowed_updates,
+            Some(vec![
+                "message".to_owned(),
+                "future_telegram_event_2".to_owned()
+            ])
+        );
+    }
+
+    #[test]
     fn rejects_invalid_allowed_updates() {
         let toml_str = r#"
 listen = "127.0.0.1:8080"
@@ -624,17 +685,24 @@ listen = "127.0.0.1:8080"
 id = "demo"
 downstream_url = "http://127.0.0.1:8081/webhook"
 webhook_secret = "s3cret"
-allowed_updates = ["invalid_update_foo"]
+allowed_updates = ["BadUpdateType"]
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         let err = validate(&config).unwrap_err();
         assert!(matches!(err, ConfigError::Validation(msg) if msg.contains("invalid update type")));
 
-        let toml_whitespace = toml_str.replace("invalid_update_foo", " chat_member");
+        let toml_whitespace = toml_str.replace("BadUpdateType", " chat_member");
         let config_ws: Config = toml::from_str(&toml_whitespace).unwrap();
         let err_ws = validate(&config_ws).unwrap_err();
         assert!(
             matches!(err_ws, ConfigError::Validation(msg) if msg.contains("invalid update type"))
+        );
+
+        let toml_empty = toml_str.replace("BadUpdateType", "");
+        let config_empty: Config = toml::from_str(&toml_empty).unwrap();
+        let err_empty = validate(&config_empty).unwrap_err();
+        assert!(
+            matches!(err_empty, ConfigError::Validation(msg) if msg.contains("invalid update type"))
         );
     }
 

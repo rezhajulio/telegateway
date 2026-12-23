@@ -376,3 +376,88 @@ async fn shutdown_and_breaker_mid_batch_leaves_no_in_flight_rows() {
         );
     }
 }
+
+#[tokio::test]
+async fn permanent_4xx_dead_letter_does_not_requeue_later_rows_in_same_chat() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+    let app = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body.clone()).await;
+                if body.contains("BAD_400") {
+                    axum::http::StatusCode::BAD_REQUEST
+                } else {
+                    axum::http::StatusCode::OK
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let downstream = format!("http://{addr}/webhook");
+
+    for concurrency in [1usize, 4usize] {
+        let db = TestDb::new();
+        let store = Store::open(db.path()).await.unwrap();
+        store
+            .insert("demo", 1, Some(99), r#"{"msg":"BAD_400"}"#)
+            .await
+            .unwrap();
+        store
+            .insert("demo", 2, Some(99), r#"{"msg":"ok-after-400"}"#)
+            .await
+            .unwrap();
+
+        let d = dispatcher(store.clone(), test_bot(downstream.clone()), concurrency);
+        let handled = d.drain_once().await;
+        assert_eq!(handled, 2, "concurrency={concurrency}");
+        assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
+        assert_eq!(store.status_of("demo", 2).await.unwrap(), "delivered");
+
+        // Second row should be delivered in one attempt (never requeued).
+        let entries = store.list("delivered", Some("demo"), 10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].update_id, 2);
+        assert_eq!(entries[0].attempts, 1);
+
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert!(first.contains("BAD_400"));
+        assert!(second.contains("ok-after-400"));
+    }
+}
+
+#[tokio::test]
+async fn high_concurrency_exceeds_default_32_claim_limit() {
+    // 48 distinct chats with concurrency=48 and 150ms downstream delay:
+    // if CLAIM_LIMIT were stuck at 32, two sequential batches would take >= 300ms.
+    let (downstream, mut rx) = stub_server(Duration::from_millis(150)).await;
+    let db = TestDb::new();
+    let store = Store::open(db.path()).await.unwrap();
+
+    for id in 1..=48i64 {
+        store
+            .insert("demo", id, Some(id), &format!(r#"{{"id":{id}}}"#))
+            .await
+            .unwrap();
+    }
+
+    let d = dispatcher(store.clone(), test_bot(downstream), 48);
+    let start = Instant::now();
+    assert_eq!(d.drain_once().await, 48);
+    let elapsed = start.elapsed();
+
+    for _ in 0..48 {
+        rx.recv().await.unwrap();
+    }
+
+    assert!(
+        elapsed < Duration::from_millis(280),
+        "48 concurrent chats took {elapsed:?}; claim_limit did not scale above 32"
+    );
+}
