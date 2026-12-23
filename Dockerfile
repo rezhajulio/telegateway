@@ -4,11 +4,13 @@
 # Builder: compile the release binary. Dependencies are built in their own
 # layer so rebuilds after source-only changes stay fast.
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src benches \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git/db \
+    mkdir -p src benches \
     && printf 'fn main() {}\n' > src/main.rs \
     && : > src/lib.rs \
     && printf 'fn main() {}\n' > benches/gateway.rs \
@@ -19,7 +21,9 @@ COPY src ./src
 COPY migrations ./migrations
 # COPY preserves host mtimes, which can predate the stub build's artifacts;
 # touch so cargo rebuilds the real sources instead of reusing the stub.
-RUN touch src/main.rs src/lib.rs \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git/db \
+    touch src/main.rs src/lib.rs \
     && cargo build --release --locked \
     && cp target/release/telegateway /usr/local/bin/telegateway
 

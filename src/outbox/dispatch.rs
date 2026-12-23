@@ -311,6 +311,9 @@ impl Dispatcher {
         done
     }
 
+    /// Run one half-open circuit-breaker probe delivery, waking the oldest
+    /// pending row if none are currently due. Returns `true` when a probe
+    /// attempt was executed.
     #[tracing::instrument(name = "outbox.probe", skip(self), fields(bot_id = %self.inner.bot.id))]
     pub async fn probe(&self) -> bool {
         self.inner.probe().await

@@ -10,6 +10,7 @@ authors = ["Rezha Julio <contact@rezhajulio.id>"]
 readme = "README.md"
 keywords = ["telegram", "webhook", "gateway", "bot", "reverse-proxy"]
 categories = ["network-programming"]
+exclude = ["example/", "Dockerfile", ".dockerignore", ".github/"]
 
 [[bin]]
 name = "telegateway"
@@ -33,9 +34,9 @@ constant_time_eq = "0.3"
 fastrand = "2"
 governor = { version = "0.10", features = ["dashmap"] }
 httpdate = "1.0"
-opentelemetry = { version = "0.32", features = ["metrics", "trace"] }
-opentelemetry-otlp = { version = "0.32", features = ["http-proto", "metrics", "trace"] }
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics", "trace"] }
+opentelemetry = { version = "0.32", default-features = false, features = ["internal-logs", "metrics", "trace"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "internal-logs", "metrics", "trace"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["rt-tokio", "internal-logs", "metrics", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -56,6 +57,19 @@ proptest = "1"
 rcgen = "0.13"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+explicit_iter_loop = "warn"
+
 [profile.release]
 strip = true
 lto = true
+codegen-units = 1
+# Keep default panic = "unwind" so a handler panic only terminates its Tokio task.
