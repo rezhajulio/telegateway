@@ -7,8 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Store::ingress_precheck` and `IngressPrecheck` to run duplicate detection
+  and queue-depth pre-checking in a single index-only SQLite query on webhook
+  ingress.
+- `Config::unknown_allowed_updates` to inspect unrecognized `allowed_updates`
+  entries for post-subscriber startup warning emission.
+- `AppState::bot_attrs` precomputed OpenTelemetry attribute cache (and
+  `AppState::bot_attrs(&self, id)` helper).
+
 ### Changed
 
+- **Breaking:** All configuration structs (`Config`, `BotConfig`, `TlsConfig`,
+  `OutboxConfig`, `CircuitBreakerConfig`, `AdminConfig`, `OtelConfig`) now use
+  `#[serde(deny_unknown_fields)]`; configs with extra or misspelled keys fail
+  fast at startup instead of silently falling back to defaults.
+- **Breaking:** `AppState` added a public `bot_attrs` field; library callers
+  constructing `AppState` literally must supply it.
+- **Breaking:** `routes::admin::list_outbox` and `routes::admin::replay`
+  removed their redundant `headers: HeaderMap` parameter and internal auth
+  check, relying on the `routes::admin::require_admin_auth` middleware layer.
+- `bots[].allowed_updates` now validates `[a-z0-9_]{1,64}` syntax and logs a
+  `WARN` in `app::build_router` for unrecognized update types instead of
+  rejecting newer Telegram Bot API update names.
+- Batched per-bot `max_dead_letters` cap pruning in `Store::prune` using the
+  `(bot_id, status, id)` index.
+- Fast-pathed `delivery_concurrency == 1` in `Dispatcher` to run chat groups
+  inline without `Semaphore`, `JoinSet`, or per-group task spawning while
+  sharing the same per-chat delivery logic.
+- Shared a single `reqwest::Client` via Axum `State` in `example/echo-rust`.
 - Added declarative `[lints.rust]` (`unsafe_code = "forbid"`,
   `missing_docs = "warn"`) and `[lints.clippy]` rules in `Cargo.toml`, and
   documented `Dispatcher::probe`.
@@ -22,6 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cargo package --locked` verification, an amd64 Docker build check, and
   prebuilt `cargo-audit` installation; pinned `Dockerfile` to
   `rust:1.100-bookworm` with BuildKit cargo cache mounts.
+
+### Fixed
+
+- Scale `Dispatcher` claim limit with `delivery_concurrency`
+  (`(concurrency * 2).max(32)`) so configured concurrency above 32 (up to 64)
+  is actually reachable.
+- Stop requeueing subsequent same-chat rows when an update is immediately
+  dead-lettered on a permanent 4xx downstream response.
+- Eagerly bind main and optional admin TCP listeners before spawning
+  `auto_register` so port conflicts fail fast without calling Telegram's
+  `setWebhook`.
+- Clear `next_attempt_at` when marking rows delivered in
+  `Store::mark_delivered`.
 
 ## [0.2.0] - 2026-12-13
 

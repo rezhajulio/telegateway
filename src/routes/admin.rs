@@ -32,15 +32,12 @@ pub struct ListQuery {
 }
 
 /// List outbox rows, newest first.
+///
+/// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
 pub async fn list_outbox(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
-    headers: HeaderMap,
 ) -> Response {
-    if !admin_ok(&state, &headers) {
-        return admin_denied(&state);
-    }
-
     let status = query.status.as_deref().unwrap_or("dead");
     if !OUTBOX_STATUSES.contains(&status) && status != "all" {
         return (
@@ -90,12 +87,10 @@ struct ReplayResponse {
 /// Re-deliver a past update to a bot's downstream, synchronously, for
 /// debugging. The downstream sees the original `update_id`, so the bot
 /// treats it like the real thing.
-#[tracing::instrument(name = "admin.replay", skip(state, headers, body))]
-pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !admin_ok(&state, &headers) {
-        return admin_denied(&state);
-    }
-
+///
+/// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
+#[tracing::instrument(name = "admin.replay", skip(state, body))]
+pub async fn replay(State(state): State<AppState>, body: Bytes) -> Response {
     let req: ReplayRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(err) => {
@@ -159,9 +154,9 @@ pub async fn replay(State(state): State<AppState>, headers: HeaderMap, body: Byt
     );
     match deliver_payload(&state.http, bot, update_id, &payload).await {
         Ok(status) => {
-            crate::otel::metrics()
-                .updates_replayed
-                .add(1, &crate::otel::bot_attrs(&bot.id));
+            if let Some(attrs) = state.bot_attrs(&bot.id) {
+                crate::otel::metrics().updates_replayed.add(1, attrs);
+            }
             (
                 StatusCode::OK,
                 Json(ReplayResponse {

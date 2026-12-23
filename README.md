@@ -138,7 +138,7 @@ rate_limit_per_minute = 30
 | `bots[].downstream_url`      | Internal bot endpoint receiving the forwarded update.       |
 | `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. |
 | `bots[].rate_limit_per_minute` | Per-chat token-bucket quota (default `30`).                |
-| `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook`. When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. |
+| `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook`. When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. Validated for `[a-z0-9_]` syntax; unrecognized names log a `WARN` on startup and are still forwarded for Bot API forward-compatibility (check logs for typos). |
 
 Set `RUST_LOG` to control log verbosity, e.g. `RUST_LOG=telegateway=debug`.
 

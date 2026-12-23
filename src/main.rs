@@ -108,7 +108,11 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
 
     // Gauge task: refresh telegateway.outbox.pending, recording 0 for absent bots
     let gauge_store = built.store.clone();
-    let gauge_bots: Vec<String> = cfg.bots.iter().map(|b| b.id.clone()).collect();
+    let gauge_bots: Vec<(String, [opentelemetry::KeyValue; 1])> = cfg
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), otel::bot_attrs(&b.id)))
+        .collect();
     let mut gauge_shutdown_rx = shutdown_rx.clone();
     workers.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -120,11 +124,9 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
                         Ok(counts) => {
                             let metrics = otel::metrics();
                             let counts_map: std::collections::HashMap<_, _> = counts.into_iter().collect();
-                            for bot_id in &gauge_bots {
+                            for (bot_id, attrs) in &gauge_bots {
                                 let n = counts_map.get(bot_id).copied().unwrap_or(0);
-                                metrics
-                                    .outbox_pending
-                                    .record(n as u64, &otel::bot_attrs(bot_id));
+                                metrics.outbox_pending.record(n as u64, attrs);
                             }
                         }
                         Err(e) => {
@@ -173,17 +175,6 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         .parse()
         .context("invalid `listen` address in config")?;
 
-    if cfg.auto_register {
-        let cfg = cfg.clone();
-        let mut rx = shutdown_rx.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = register::register_all(&cfg, register::TELEGRAM_API_BASE) => {}
-                () = wait_for_shutdown(&mut rx) => {}
-            }
-        });
-    }
-
     // Spawn SIGHUP reload task if TLS configured
     let rustls_config = if let Some(tls) = &cfg.tls {
         let r_cfg =
@@ -204,8 +195,12 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let main_shutdown_rx = shutdown_rx.clone();
     let admin_shutdown_rx = shutdown_rx.clone();
 
-    // Parse admin listener address before spawning either server so startup
-    // fails fast on invalid config.
+    // Bind listeners eagerly before spawning servers or auto_register so port
+    // conflicts fail fast without calling Telegram's setWebhook.
+    let main_listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind main on {addr}"))?;
+
     let admin_target = if let Some(admin_r) = admin_router {
         let admin_listen = cfg
             .admin
@@ -215,7 +210,10 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         let admin_addr: SocketAddr = admin_listen
             .parse()
             .context("invalid admin.listen address in config")?;
-        Some((admin_addr, admin_r))
+        let admin_listener = tokio::net::TcpListener::bind(admin_addr)
+            .await
+            .with_context(|| format!("failed to bind admin on {admin_addr}"))?;
+        Some((admin_listener, admin_r))
     } else {
         None
     };
@@ -223,21 +221,32 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     // Spawn servers as tasks so `tokio::select!` does not drop them before
     // `shutdown_tx` triggers graceful drain.
     let mut main_server = Some(tokio::spawn(serve_router(
-        addr,
+        main_listener,
         router,
         rustls_config.clone(),
         main_shutdown_rx,
         "main",
     )));
-    let mut admin_server = admin_target.map(|(admin_addr, admin_r)| {
+    let mut admin_server = admin_target.map(|(admin_listener, admin_r)| {
         tokio::spawn(serve_router(
-            admin_addr,
+            admin_listener,
             admin_r,
             rustls_config,
             admin_shutdown_rx,
             "admin",
         ))
     });
+
+    if cfg.auto_register {
+        let cfg = cfg.clone();
+        let mut rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = register::register_all(&cfg, register::TELEGRAM_API_BASE) => {}
+                () = wait_for_shutdown(&mut rx) => {}
+            }
+        });
+    }
 
     // Run server(s) and supervisor concurrently
     let mut unexpected_exit: Option<String> = None;
@@ -375,12 +384,15 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 }
 
 async fn serve_router(
-    addr: SocketAddr,
+    listener: tokio::net::TcpListener,
     router: axum::Router,
     rustls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     mut shutdown_rx: watch::Receiver<bool>,
     name: &'static str,
 ) -> anyhow::Result<()> {
+    let addr = listener
+        .local_addr()
+        .with_context(|| format!("failed to query local address for {name}"))?;
     let wait_shutdown = async move {
         wait_for_shutdown(&mut shutdown_rx).await;
     };
@@ -388,13 +400,17 @@ async fn serve_router(
     match rustls_config {
         Some(rc) => {
             tracing::info!(%addr, server = name, "listening (https)");
+            let std_listener = listener
+                .into_std()
+                .with_context(|| format!("failed to convert {name} listener for https"))?;
             let handle = axum_server::Handle::new();
             let shutdown_handle = handle.clone();
             tokio::spawn(async move {
                 wait_shutdown.await;
                 shutdown_handle.graceful_shutdown(Some(Duration::from_secs(30)));
             });
-            axum_server::bind_rustls(addr, rc)
+            axum_server::from_tcp_rustls(std_listener, rc)
+                .with_context(|| format!("failed to create {name} https server"))?
                 .handle(handle)
                 .serve(router.into_make_service())
                 .await
@@ -402,9 +418,6 @@ async fn serve_router(
         }
         None => {
             tracing::info!(%addr, server = name, "listening (http)");
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("failed to bind {name} on {addr}"))?;
             axum::serve(listener, router)
                 .with_graceful_shutdown(wait_shutdown)
                 .await

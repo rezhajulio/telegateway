@@ -61,6 +61,14 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
              slow deliveries may be requeued and duplicated while still in flight"
         );
     }
+    for (bot_id, update_type) in config.unknown_allowed_updates() {
+        tracing::warn!(
+            bot_id,
+            update_type,
+            "unrecognized update type in `allowed_updates`; forwarding to Telegram anyway \
+             (check for typos — Telegram silently ignores unknown update types)"
+        );
+    }
     let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
         .await
         .context("failed to open outbox database")?;
@@ -98,6 +106,11 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
 
     let policy = AdmissionPolicy::new(&config.bots);
     let admin_listen = config.admin.as_ref().and_then(|a| a.listen.clone());
+    let bot_attrs: HashMap<String, _> = config
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), crate::otel::bot_attrs(&b.id)))
+        .collect();
     let bots: HashMap<String, _> = config.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
     let state = AppState {
         policy: policy.clone(),
@@ -105,6 +118,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         http,
         store: store.clone(),
         notifies: Arc::new(notifies),
+        bot_attrs: Arc::new(bot_attrs),
         admin_token: config.admin.map(|a| a.token),
         max_pending: config.outbox.max_pending,
     };

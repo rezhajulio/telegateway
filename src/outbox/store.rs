@@ -64,6 +64,15 @@ pub enum InsertOutcome {
     CapExceeded,
 }
 
+/// Combined duplicate and queue-depth pre-check result for webhook ingress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngressPrecheck {
+    /// Whether `(bot_id, update_id)` already exists in the outbox.
+    pub exists: bool,
+    /// Current count of `pending` and `in_flight` rows for the bot.
+    pub pending_total: i64,
+}
+
 /// SQLite-backed outbox storage. Clone is cheap: clones share the pool.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -237,6 +246,30 @@ impl Store {
                 .await?;
         Ok(found.is_some())
     }
+
+    /// Combined index-only pre-check for webhook ingress: checks whether
+    /// `(bot_id, update_id)` already exists and counts the bot's pending +
+    /// in-flight rows in a single SQLite round-trip.
+    pub async fn ingress_precheck(
+        &self,
+        bot_id: &str,
+        update_id: i64,
+    ) -> Result<IngressPrecheck, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT
+               EXISTS(SELECT 1 FROM outbox WHERE bot_id = ? AND update_id = ?) AS already_exists,
+               (SELECT COUNT(*) FROM outbox WHERE bot_id = ? AND status IN ('pending', 'in_flight')) AS pending_total",
+        )
+        .bind(bot_id)
+        .bind(update_id)
+        .bind(bot_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(IngressPrecheck {
+            exists: row.get::<i64, _>("already_exists") != 0,
+            pending_total: row.get::<i64, _>("pending_total"),
+        })
+    }
     /// Insert an accepted update with an optional chat key. Returns `false` when
     /// the `(bot_id, update_id)` pair is already queued: a Telegram redelivery.
     pub async fn insert(
@@ -355,9 +388,9 @@ impl Store {
         Ok(rows)
     }
 
-    /// Mark a claimed row delivered.
+    /// Mark a claimed row delivered and clear its claim timestamp.
     pub async fn mark_delivered(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE outbox SET status = 'delivered' WHERE id = ?")
+        sqlx::query("UPDATE outbox SET status = 'delivered', next_attempt_at = NULL WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -546,18 +579,48 @@ impl Store {
             tokio::task::yield_now().await;
         }
 
-        // Cap dead letters per bot: keep only the newest `max_dead_per_bot`.
-        sqlx::query(
-            "DELETE FROM outbox WHERE id IN (
-               SELECT id FROM (
-                 SELECT id, ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS rn
-                 FROM outbox WHERE status = 'dead'
-               ) WHERE rn > ?
-             )",
+        // Cap dead letters per bot in bounded batches using the `(bot_id, status, id)` index.
+        let over_cap: Vec<(String, i64)> = sqlx::query(
+            "SELECT bot_id, COUNT(*) AS n
+             FROM outbox
+             WHERE status = 'dead'
+             GROUP BY bot_id
+             HAVING COUNT(*) > ?",
         )
         .bind(max_dead_per_bot)
-        .execute(&self.pool)
-        .await?;
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.get("bot_id"), r.get::<i64, _>("n")))
+        .collect();
+
+        for (bot_id, count) in over_cap {
+            let mut remaining = count.saturating_sub(max_dead_per_bot);
+            while remaining > 0 {
+                let batch = remaining.min(BATCH_SIZE);
+                let res = sqlx::query(
+                    "DELETE FROM outbox WHERE id IN (
+                       SELECT id FROM outbox
+                       WHERE bot_id = ? AND status = 'dead'
+                       ORDER BY id ASC
+                       LIMIT ?
+                     )",
+                )
+                .bind(&bot_id)
+                .bind(batch)
+                .execute(&self.pool)
+                .await?;
+                let deleted = res.rows_affected() as i64;
+                if deleted == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(deleted);
+                if remaining > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -839,6 +902,69 @@ mod tests {
         assert!(!store.exists("demo", 42).await.expect("exists false"));
         store.insert("demo", 42, None, "{}").await.expect("insert");
         assert!(store.exists("demo", 42).await.expect("exists true"));
+    }
+
+    #[tokio::test]
+    async fn ingress_precheck_reports_existence_and_pending_count() {
+        let (_dir, store) = fresh_store().await;
+        let p0 = store.ingress_precheck("demo", 1).await.expect("precheck 0");
+        assert!(!p0.exists);
+        assert_eq!(p0.pending_total, 0);
+
+        store.insert("demo", 1, None, "{}").await.expect("insert 1");
+        store.insert("demo", 2, None, "{}").await.expect("insert 2");
+        let p1 = store.ingress_precheck("demo", 1).await.expect("precheck 1");
+        assert!(p1.exists);
+        assert_eq!(p1.pending_total, 2);
+
+        let p3 = store.ingress_precheck("demo", 3).await.expect("precheck 3");
+        assert!(!p3.exists);
+        assert_eq!(p3.pending_total, 2);
+
+        // Delivered rows still count as existing for dedupe, but not pending.
+        let claimed = store.claim_due("demo", 1).await.expect("claim");
+        store
+            .mark_delivered(claimed[0].id)
+            .await
+            .expect("mark_delivered");
+        let entries = store
+            .list("delivered", Some("demo"), 10)
+            .await
+            .expect("list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].next_attempt_at, None);
+
+        let p_after = store
+            .ingress_precheck("demo", 1)
+            .await
+            .expect("precheck after");
+        assert!(p_after.exists);
+        assert_eq!(p_after.pending_total, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_caps_dead_letters_per_bot_keeping_newest() {
+        let (_dir, store) = fresh_store().await;
+        for id in 1..=5 {
+            store.insert("bot-a", id, None, "{}").await.expect("insert");
+            let claimed = store.claim_due("bot-a", 1).await.expect("claim");
+            store.mark_dead(claimed[0].id, "400").await.expect("dead");
+        }
+        for id in 1..=3 {
+            store.insert("bot-b", id, None, "{}").await.expect("insert");
+            let claimed = store.claim_due("bot-b", 1).await.expect("claim");
+            store.mark_dead(claimed[0].id, "400").await.expect("dead");
+        }
+
+        store.prune(0, 0, 2).await.expect("prune");
+
+        let a_dead = store.list("dead", Some("bot-a"), 10).await.expect("list a");
+        let a_ids: Vec<i64> = a_dead.iter().map(|r| r.update_id).collect();
+        assert_eq!(a_ids, vec![5, 4]);
+
+        let b_dead = store.list("dead", Some("bot-b"), 10).await.expect("list b");
+        let b_ids: Vec<i64> = b_dead.iter().map(|r| r.update_id).collect();
+        assert_eq!(b_ids, vec![3, 2]);
     }
 
     #[tokio::test]

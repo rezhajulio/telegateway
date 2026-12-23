@@ -14,8 +14,19 @@ use crate::config::BotConfig;
 
 use super::{CircuitBreaker, Decision, OutboxRow, Store, now_millis};
 
-/// How many rows one drain pass claims at most.
-const CLAIM_LIMIT: i64 = 32;
+/// Minimum rows one drain pass claims at most; scales up with concurrency.
+const MIN_CLAIM_LIMIT: i64 = 32;
+
+/// Outcome of delivering a single claimed row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryOutcome {
+    /// Delivered with a 2xx downstream status.
+    Delivered,
+    /// Permanent 4xx failure: row was dead-lettered and no longer blocks its chat.
+    DeadLettered,
+    /// Transient failure: row stays pending/retried and blocks later rows in its chat.
+    RetryableFailure,
+}
 
 /// Delivery error from downstream HTTP request.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -127,6 +138,7 @@ struct DispatcherInner {
     store: Store,
     http: reqwest::Client,
     bot: BotConfig,
+    bot_attrs: [opentelemetry::KeyValue; 1],
     max_attempts: u32,
     poll_interval: Duration,
     notify: Arc<Notify>,
@@ -145,11 +157,13 @@ impl Dispatcher {
         notify: Arc<Notify>,
         breaker: CircuitBreaker,
     ) -> Self {
+        let bot_attrs = crate::otel::bot_attrs(&bot.id);
         Self {
             inner: Arc::new(DispatcherInner {
                 store,
                 http,
                 bot,
+                bot_attrs,
                 max_attempts,
                 poll_interval: poll_interval.max(Duration::from_millis(1)),
                 notify,
@@ -168,6 +182,13 @@ impl Dispatcher {
     pub fn with_concurrency(mut self, n: usize) -> Self {
         self.concurrency = n.max(1);
         self
+    }
+
+    fn claim_limit(&self) -> i64 {
+        i64::try_from(self.concurrency)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(2)
+            .max(MIN_CLAIM_LIMIT)
     }
 
     #[doc(hidden)] // test support
@@ -189,6 +210,7 @@ impl Dispatcher {
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> usize {
         let mut done = 0;
+        let claim_limit = self.claim_limit();
         loop {
             if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
                 break;
@@ -196,7 +218,7 @@ impl Dispatcher {
             let rows = match self
                 .inner
                 .store
-                .claim_due(&self.inner.bot.id, CLAIM_LIMIT)
+                .claim_due(&self.inner.bot.id, claim_limit)
                 .await
             {
                 Ok(rows) => rows,
@@ -231,6 +253,31 @@ impl Dispatcher {
                 }
             }
 
+            if self.concurrency == 1 {
+                let mut groups_iter = groups.into_iter();
+                while let Some(group) = groups_iter.next() {
+                    if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
+                        let ids: Vec<i64> = group
+                            .into_iter()
+                            .map(|r| r.id)
+                            .chain(groups_iter.flat_map(|g| g.into_iter().map(|r| r.id)))
+                            .collect();
+                        if !ids.is_empty()
+                            && let Err(e) = self.inner.store.requeue(&ids).await
+                        {
+                            tracing::error!(
+                                bot_id = %self.inner.bot.id,
+                                error = %e,
+                                "failed to requeue rows after breaker opened or shutdown"
+                            );
+                        }
+                        break;
+                    }
+                    done += self.inner.deliver_chat_group(group, shutdown).await;
+                }
+                continue;
+            }
+
             let sem = Arc::new(tokio::sync::Semaphore::new(self.concurrency));
             let mut set = tokio::task::JoinSet::new();
 
@@ -262,40 +309,7 @@ impl Dispatcher {
                 let shutdown = shutdown.clone();
                 set.spawn(async move {
                     let _permit = permit;
-                    let mut attempted = 0;
-                    let mut rows_iter = group.into_iter();
-                    while let Some(row) = rows_iter.next() {
-                        if *shutdown.borrow() || !matches!(inner.decide(), Decision::Allow) {
-                            let ids: Vec<i64> = std::iter::once(row.id)
-                                .chain(rows_iter.map(|r| r.id))
-                                .collect();
-                            if let Err(e) = inner.store.requeue(&ids).await {
-                                tracing::error!(
-                                    bot_id = %inner.bot.id,
-                                    error = %e,
-                                    "failed to requeue rows after breaker opened or shutdown"
-                                );
-                            }
-                            break;
-                        }
-
-                        let outcome = inner.deliver_row(&row).await;
-                        attempted += 1;
-                        if !outcome {
-                            let ids: Vec<i64> = rows_iter.map(|r| r.id).collect();
-                            if !ids.is_empty()
-                                && let Err(e) = inner.store.requeue(&ids).await
-                            {
-                                tracing::error!(
-                                    bot_id = %inner.bot.id,
-                                    error = %e,
-                                    "failed to requeue remaining rows after failure"
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    attempted
+                    inner.deliver_chat_group(group, &shutdown).await
                 });
             }
 
@@ -379,7 +393,50 @@ impl DispatcherInner {
         let value = self.lock_breaker().gauge_value(Instant::now());
         crate::otel::metrics()
             .breaker_state
-            .record(value, &crate::otel::bot_attrs(&self.bot.id));
+            .record(value, &self.bot_attrs);
+    }
+
+    /// Deliver a single chat's rows in order, requeueing remaining rows if
+    /// shutdown is requested, the breaker opens, or a retryable failure occurs.
+    async fn deliver_chat_group(
+        &self,
+        group: Vec<OutboxRow>,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> usize {
+        let mut attempted = 0;
+        let mut rows_iter = group.into_iter();
+        while let Some(row) = rows_iter.next() {
+            if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
+                let ids: Vec<i64> = std::iter::once(row.id)
+                    .chain(rows_iter.map(|r| r.id))
+                    .collect();
+                if let Err(e) = self.store.requeue(&ids).await {
+                    tracing::error!(
+                        bot_id = %self.bot.id,
+                        error = %e,
+                        "failed to requeue rows after breaker opened or shutdown"
+                    );
+                }
+                break;
+            }
+
+            let outcome = self.deliver_row(&row).await;
+            attempted += 1;
+            if outcome == DeliveryOutcome::RetryableFailure {
+                let ids: Vec<i64> = rows_iter.map(|r| r.id).collect();
+                if !ids.is_empty()
+                    && let Err(e) = self.store.requeue(&ids).await
+                {
+                    tracing::error!(
+                        bot_id = %self.bot.id,
+                        error = %e,
+                        "failed to requeue remaining rows after failure"
+                    );
+                }
+                break;
+            }
+        }
+        attempted
     }
 
     async fn mark_delivered_with_retry(&self, row_id: i64, update_id: i64) {
@@ -415,10 +472,9 @@ impl DispatcherInner {
     ) {
         let err_str = error.to_string();
         let metrics = crate::otel::metrics();
-        let attrs = crate::otel::bot_attrs(&self.bot.id);
         self.lock_breaker().on_failure(Instant::now());
         self.record_breaker_state();
-        metrics.updates_failed.add(1, &attrs);
+        metrics.updates_failed.add(1, &self.bot_attrs);
         let min_delay = match error {
             DeliveryError::Status {
                 status,
@@ -444,7 +500,7 @@ impl DispatcherInner {
                 "{context} failed, retrying"
             ),
             Ok(None) => {
-                metrics.updates_dead_lettered.add(1, &attrs);
+                metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                 tracing::warn!(
                     bot_id = %self.bot.id,
                     update_id = row.update_id,
@@ -467,18 +523,17 @@ impl DispatcherInner {
         skip(self, row),
         fields(bot_id = %self.bot.id, update_id = row.update_id)
     )]
-    async fn deliver_row(&self, row: &OutboxRow) -> bool {
+    async fn deliver_row(&self, row: &OutboxRow) -> DeliveryOutcome {
         let started = Instant::now();
         let metrics = crate::otel::metrics();
-        let attrs = crate::otel::bot_attrs(&self.bot.id);
         match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
             Ok(_) => {
                 self.lock_breaker().on_success();
                 self.record_breaker_state();
-                metrics.updates_delivered.add(1, &attrs);
+                metrics.updates_delivered.add(1, &self.bot_attrs);
                 metrics
                     .delivery_latency_ms
-                    .record(started.elapsed().as_millis() as f64, &attrs);
+                    .record(started.elapsed().as_millis() as f64, &self.bot_attrs);
                 self.mark_delivered_with_retry(row.id, row.update_id).await;
                 tracing::info!(
                     bot_id = %self.bot.id,
@@ -486,13 +541,13 @@ impl DispatcherInner {
                     latency_ms = started.elapsed().as_millis(),
                     "update delivered"
                 );
-                true
+                DeliveryOutcome::Delivered
             }
             Err(error) => {
                 if is_permanent(&error) {
                     let err_str = error.to_string();
-                    metrics.updates_failed.add(1, &attrs);
-                    metrics.updates_dead_lettered.add(1, &attrs);
+                    metrics.updates_failed.add(1, &self.bot_attrs);
+                    metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                     if let Err(e) = self.store.mark_dead(row.id, &err_str).await {
                         tracing::error!(
                             bot_id = %self.bot.id,
@@ -507,10 +562,11 @@ impl DispatcherInner {
                         error = %err_str,
                         "permanent delivery failure, dead-lettered"
                     );
+                    DeliveryOutcome::DeadLettered
                 } else {
                     self.record_transient_failure(row, &error, "delivery").await;
+                    DeliveryOutcome::RetryableFailure
                 }
-                false
             }
         }
     }
@@ -557,15 +613,14 @@ impl DispatcherInner {
         );
         let started = Instant::now();
         let metrics = crate::otel::metrics();
-        let attrs = crate::otel::bot_attrs(&self.bot.id);
         match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
             Ok(_) => {
                 self.lock_breaker().on_success();
                 self.record_breaker_state();
-                metrics.updates_delivered.add(1, &attrs);
+                metrics.updates_delivered.add(1, &self.bot_attrs);
                 metrics
                     .delivery_latency_ms
-                    .record(started.elapsed().as_millis() as f64, &attrs);
+                    .record(started.elapsed().as_millis() as f64, &self.bot_attrs);
                 self.mark_delivered_with_retry(row.id, row.update_id).await;
                 tracing::info!(
                     bot_id = %self.bot.id,
