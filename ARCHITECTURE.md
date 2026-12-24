@@ -94,7 +94,7 @@ Response contract with Telegram:
 | `state`           | Shared `AppState` injected into every handler.                        |
 | `routes::health`  | `/healthz` (liveness) and `/readyz` (readiness, checks the outbox).   |
 | `routes::webhook` | The ingress handler: authenticate → adapt → admit → persist → log.    |
-| `routes::admin`   | `/outbox` listing and `/outbox/replay`, bearer-token guarded.          |
+| `routes::admin`   | `/outbox` listing (with cursor pagination), `/outbox/replay`, `/outbox/requeue`, and `/status`, bearer-token guarded. |
 | `outbox::store`   | SQLite persistence: insert, atomic claim, retry bookkeeping, prune.    |
 | `outbox::dispatch`| Per-bot delivery tasks with exponential-backoff retries; janitor and stale-claim sweeper. |
 | `outbox::breaker` | Per-bot circuit breaker: fast-fail while downstream is down.          |

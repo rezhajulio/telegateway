@@ -389,6 +389,12 @@ async fn admin_routes_missing_without_token_config() {
             Some(ADMIN_SECRET),
             json!({"bot_id": "demo", "update_id": 1}),
         ),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo"}),
+        ),
+        admin_get("/status", Some(ADMIN_SECRET)),
     ] {
         let resp = built.router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -863,18 +869,49 @@ async fn admin_on_separate_router_when_admin_listen_set() {
     assert!(built.admin_router.is_some());
     let admin_router = built.admin_router.unwrap();
 
-    let resp_pub = built
-        .router
-        .oneshot(admin_get("/outbox", Some(ADMIN_SECRET)))
-        .await
-        .unwrap();
-    assert_eq!(resp_pub.status(), StatusCode::NOT_FOUND);
+    for req in [
+        admin_get("/outbox", Some(ADMIN_SECRET)),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo"}),
+        ),
+        admin_get("/status", Some(ADMIN_SECRET)),
+    ] {
+        let resp_pub = built.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp_pub.status(), StatusCode::NOT_FOUND);
+    }
 
-    let resp_admin = admin_router
-        .oneshot(admin_get("/outbox", Some(ADMIN_SECRET)))
-        .await
-        .unwrap();
-    assert_eq!(resp_admin.status(), StatusCode::OK);
+    // Separate admin listener must enforce bearer auth on all admin endpoints
+    // (including /status and /outbox/requeue) before body parsing.
+    for req in [
+        admin_get("/status", None),
+        admin_get("/status", Some("wrong")),
+        admin_post("/outbox/requeue", None, json!({"bot_id": "demo"})),
+        admin_post("/outbox/requeue", Some("wrong"), json!({"bot_id": "demo"})),
+        Request::builder()
+            .method("POST")
+            .uri("/outbox/requeue")
+            .header("content-type", "application/json")
+            .body(Body::from("not valid json"))
+            .unwrap(),
+    ] {
+        let resp_unauth = admin_router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    for req in [
+        admin_get("/outbox", Some(ADMIN_SECRET)),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo"}),
+        ),
+        admin_get("/status", Some(ADMIN_SECRET)),
+    ] {
+        let resp_admin = admin_router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp_admin.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]
@@ -891,4 +928,554 @@ async fn admin_list_without_token_returns_401_before_query_parsing() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn outbox_list_cursor_pagination_and_validation() {
+    let (downstream, _rx) = stub_downstream().await;
+    let (_tmp, config) = test_config_full(downstream, 30, true);
+    let built = app::build_router(config).await.unwrap();
+
+    for uid in 1..=5 {
+        let resp = built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(uid, 7)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Page 1: newest 2 rows (5, 4).
+    let (s1, p1) = read_json(
+        built.router.clone(),
+        admin_get("/outbox?status=pending&limit=2", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let p1_arr = p1.as_array().unwrap();
+    assert_eq!(p1_arr.len(), 2);
+    assert_eq!(p1_arr[0]["update_id"], 5);
+    assert_eq!(p1_arr[1]["update_id"], 4);
+    let cursor1 = p1_arr[1]["id"].as_i64().unwrap();
+
+    // Page 2: next 2 rows (3, 2).
+    let (s2, p2) = read_json(
+        built.router.clone(),
+        admin_get(
+            &format!("/outbox?status=pending&limit=2&before_id={cursor1}"),
+            Some(ADMIN_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let p2_arr = p2.as_array().unwrap();
+    assert_eq!(p2_arr.len(), 2);
+    assert_eq!(p2_arr[0]["update_id"], 3);
+    assert_eq!(p2_arr[1]["update_id"], 2);
+    let cursor2 = p2_arr[1]["id"].as_i64().unwrap();
+
+    // Page 3: last row (1).
+    let (s3, p3) = read_json(
+        built.router.clone(),
+        admin_get(
+            &format!("/outbox?status=pending&limit=2&before_id={cursor2}"),
+            Some(ADMIN_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let p3_arr = p3.as_array().unwrap();
+    assert_eq!(p3_arr.len(), 1);
+    assert_eq!(p3_arr[0]["update_id"], 1);
+    let cursor3 = p3_arr[0]["id"].as_i64().unwrap();
+
+    // Page 4: empty.
+    let (s4, p4) = read_json(
+        built.router.clone(),
+        admin_get(
+            &format!("/outbox?status=pending&limit=2&before_id={cursor3}"),
+            Some(ADMIN_SECRET),
+        ),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(p4, json!([]));
+
+    // Non-positive / non-numeric before_id and unknown query params are rejected with 400.
+    for bad in [
+        "/outbox?status=pending&before_id=0",
+        "/outbox?status=pending&before_id=-5",
+        "/outbox?status=pending&before_id=abc",
+        "/outbox?before=123",
+        "/outbox?status=pending&unknown_param=1",
+    ] {
+        let resp = built
+            .router
+            .clone()
+            .oneshot(admin_get(bad, Some(ADMIN_SECRET)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path {bad}");
+    }
+}
+
+#[tokio::test]
+async fn requeue_requires_auth_and_validates_payload() {
+    let (downstream, _rx) = stub_downstream().await;
+    let (_tmp, config) = test_config_full(downstream, 30, true);
+    let built = app::build_router(config).await.unwrap();
+
+    // Auth runs before body parsing: invalid JSON without token -> 401.
+    let bad_unauthed = Request::builder()
+        .method("POST")
+        .uri("/outbox/requeue")
+        .header("content-type", "application/json")
+        .body(Body::from("not valid json"))
+        .unwrap();
+    let resp = built.router.clone().oneshot(bad_unauthed).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong token -> 401.
+    let resp = built
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/outbox/requeue",
+            Some("wrong"),
+            json!({"bot_id": "demo"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Unknown bot -> 404.
+    let resp = built
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "nope"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Bad payloads -> 400.
+    let too_many_ids: Vec<i64> = (1..=501).collect();
+    for bad_body in [
+        json!({"bot_id": "demo", "update_ids": []}),
+        json!({"bot_id": "demo", "update_ids": too_many_ids}),
+        json!({"bot_id": "demo", "update_ids": [1], "limit": 10}),
+        json!({"bot_id": "demo", "limit": 0}),
+        json!({"bot_id": "demo", "limit": -1}),
+        json!({"bot_id": "demo", "limit": 501}),
+        json!({"bot_id": "demo", "unknown_field": true}),
+    ] {
+        let resp = built
+            .router
+            .clone()
+            .oneshot(admin_post(
+                "/outbox/requeue",
+                Some(ADMIN_SECRET),
+                bad_body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn requeue_resets_dead_rows_and_wakes_dispatcher_for_delivery() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+
+    let status_code = Arc::new(AtomicU16::new(400));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let status_for_handler = Arc::clone(&status_code);
+    let downstream_router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move |body: String| {
+            let tx = tx.clone();
+            let code = status_for_handler.load(Ordering::Relaxed);
+            async move {
+                if code == 200 {
+                    let _ = tx.send(body);
+                    (StatusCode::OK, "ok")
+                } else {
+                    (StatusCode::from_u16(code).unwrap(), "bad request")
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, downstream_router).await.unwrap();
+    });
+    let downstream_url = format!("http://{addr}/webhook");
+
+    // Use a long poll interval (60s) so waking via Notify is genuinely tested.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+poll_interval_ms = 60000
+
+[admin]
+token = "{ADMIN_SECRET}"
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream_url}"
+webhook_secret = "{SECRET}"
+rate_limit_per_minute = 30
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+
+    // Ingest 4 updates while downstream answers 400 -> all 4 dead-letter.
+    for uid in 101..=104 {
+        let resp = built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(uid, 7)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    built.dispatchers[0].drain_once().await;
+    for uid in 101..=104 {
+        assert_eq!(built.store.status_of("demo", uid).await.unwrap(), "dead");
+    }
+
+    // Fix downstream to answer 200 OK.
+    status_code.store(200, Ordering::Relaxed);
+
+    // 1. Requeue oldest 2 dead rows by limit (101, 102).
+    let (st, body) = read_json(
+        built.router.clone(),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo", "limit": 2}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 2, "update_ids": [101, 102]})
+    );
+
+    let (st, pending) = read_json(
+        built.router.clone(),
+        admin_get("/outbox?status=pending&bot_id=demo", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pending_arr = pending.as_array().unwrap();
+    assert_eq!(pending_arr.len(), 2);
+    for entry in pending_arr {
+        assert_eq!(entry["attempts"], 0);
+        assert!(entry["next_attempt_at"].is_null());
+        assert!(entry["last_error"].is_null());
+    }
+
+    built.dispatchers[0].drain_once().await;
+    let mut delivered_ids = Vec::new();
+    for _ in 0..2 {
+        let raw = rx.recv().await.expect("requeued update delivered");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        delivered_ids.push(v["update_id"].as_i64().unwrap());
+    }
+    assert_eq!(delivered_ids, vec![101, 102]);
+    assert_eq!(
+        built.store.status_of("demo", 101).await.unwrap(),
+        "delivered"
+    );
+    assert_eq!(
+        built.store.status_of("demo", 102).await.unwrap(),
+        "delivered"
+    );
+    assert_eq!(built.store.status_of("demo", 103).await.unwrap(), "dead");
+    assert_eq!(built.store.status_of("demo", 104).await.unwrap(), "dead");
+
+    // 2. Spawn the real dispatcher loop (with 60s poll interval) and requeue
+    // update 104 by explicit update_ids (mixing in delivered 101 and missing 999)
+    // to prove `POST /outbox/requeue` wakes the dispatcher immediately.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dispatcher_task = tokio::spawn(built.dispatchers[0].clone().run(shutdown_rx));
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    let (st, body) = read_json(
+        built.router.clone(),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo", "update_ids": [104, 104, 101, 999]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 1, "update_ids": [104]})
+    );
+
+    let delivered_104 = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("dispatcher should wake and deliver within 3s")
+        .expect("channel open");
+    let v104: serde_json::Value = serde_json::from_str(&delivered_104).unwrap();
+    assert_eq!(v104["update_id"], 104);
+
+    let _ = shutdown_tx.send(true);
+    dispatcher_task.await.unwrap();
+
+    assert_eq!(
+        built.store.status_of("demo", 104).await.unwrap(),
+        "delivered"
+    );
+    assert_eq!(built.store.status_of("demo", 103).await.unwrap(), "dead");
+
+    // Retrying the same update_ids is idempotent (104 is already delivered).
+    let (st, retry_body) = read_json(
+        built.router.clone(),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo", "update_ids": [104]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        retry_body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 0, "update_ids": []})
+    );
+}
+
+#[tokio::test]
+async fn status_requires_auth_and_reports_counts_and_live_breaker_state() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    };
+
+    let status_code = Arc::new(AtomicU16::new(200));
+    let status_for_handler = Arc::clone(&status_code);
+    let downstream_router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move || {
+            let code = status_for_handler.load(Ordering::Relaxed);
+            async move { (StatusCode::from_u16(code).unwrap(), "resp") }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, downstream_router).await.unwrap();
+    });
+    let downstream_url = format!("http://{addr}/webhook");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    // List `zeta` before `alpha` to verify `/status` sorts deterministically.
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+max_attempts = 10
+
+[circuit_breaker]
+failure_threshold = 2
+cooldown_secs = 60
+max_cooldown_secs = 120
+
+[admin]
+token = "{ADMIN_SECRET}"
+
+[[bots]]
+id = "zeta"
+downstream_url = "{downstream_url}"
+webhook_secret = "{SECRET}"
+
+[[bots]]
+id = "alpha"
+downstream_url = "{downstream_url}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+
+    // Unauthenticated / wrong token -> 401.
+    for token in [None, Some("wrong")] {
+        let resp = built
+            .router
+            .clone()
+            .oneshot(admin_get("/status", token))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Initial state: sorted bots, both closed, all counts zero.
+    let (st, initial) = read_json(
+        built.router.clone(),
+        admin_get("/status", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        initial,
+        json!({
+            "bots": [
+                {
+                    "bot_id": "alpha",
+                    "breaker": "closed",
+                    "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
+                },
+                {
+                    "bot_id": "zeta",
+                    "breaker": "closed",
+                    "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
+                }
+            ]
+        })
+    );
+
+    let alpha_dispatcher = built
+        .dispatchers
+        .iter()
+        .find(|d| d.bot_id() == "alpha")
+        .expect("alpha dispatcher");
+
+    // 1 delivered row on alpha.
+    built.store.insert("alpha", 1, Some(1), "{}").await.unwrap();
+    alpha_dispatcher.drain_once().await;
+
+    // 1 dead row on alpha (400 permanent failure, does not trip breaker).
+    status_code.store(400, Ordering::Relaxed);
+    built.store.insert("alpha", 2, Some(2), "{}").await.unwrap();
+    alpha_dispatcher.drain_once().await;
+
+    // 2 failing deliveries (500) on alpha to trip the circuit breaker (threshold = 2).
+    status_code.store(500, Ordering::Relaxed);
+    built.store.insert("alpha", 3, Some(3), "{}").await.unwrap();
+    built.store.insert("alpha", 4, Some(4), "{}").await.unwrap();
+    alpha_dispatcher.drain_once().await;
+
+    // 1 in_flight row on alpha (claimed directly).
+    built.store.insert("alpha", 5, Some(5), "{}").await.unwrap();
+    let claimed = built.store.claim_due("alpha", 1).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].update_id, 5);
+
+    let (st, after) = read_json(
+        built.router.clone(),
+        admin_get("/status", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        after,
+        json!({
+            "bots": [
+                {
+                    "bot_id": "alpha",
+                    "breaker": "open",
+                    "outbox": { "pending": 2, "in_flight": 1, "delivered": 1, "dead": 1 }
+                },
+                {
+                    "bot_id": "zeta",
+                    "breaker": "closed",
+                    "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
+                }
+            ]
+        })
+    );
+}
+
+#[tokio::test]
+async fn status_reports_unknown_breaker_when_handle_is_missing() {
+    use std::{collections::HashMap, sync::Arc};
+    use telegateway::{outbox::Store, policy::AdmissionPolicy, routes::admin, state::AppState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("outbox.db");
+    let store = Store::open(db.to_str().unwrap()).await.unwrap();
+    let cfg = telegateway::config::load_from_str(&format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{}"
+
+[admin]
+token = "{ADMIN_SECRET}"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:9999/webhook"
+webhook_secret = "{SECRET}"
+"#,
+        db.to_str().unwrap()
+    ))
+    .unwrap();
+
+    let policy = AdmissionPolicy::new(&cfg.bots);
+    let bots: HashMap<String, _> = cfg.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
+    let state = AppState {
+        bots: Arc::new(bots),
+        policy,
+        http: reqwest::Client::new(),
+        store,
+        notifies: Arc::new(HashMap::new()),
+        // Deliberately omit breaker wiring to verify `/status` reports "unknown"
+        // instead of silently masking the missing handle as "closed".
+        breakers: Arc::new(HashMap::new()),
+        bot_attrs: Arc::new(HashMap::new()),
+        admin_token: Some(ADMIN_SECRET.to_owned()),
+        max_pending: 10_000,
+    };
+
+    let router = axum::Router::new()
+        .route("/status", axum::routing::get(admin::status))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin::require_admin_auth,
+        ))
+        .with_state(state);
+
+    let (st, body) = read_json(router, admin_get("/status", Some(ADMIN_SECRET))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "bots": [
+                {
+                    "bot_id": "demo",
+                    "breaker": "unknown",
+                    "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
+                }
+            ]
+        })
+    );
 }

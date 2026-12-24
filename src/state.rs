@@ -7,7 +7,11 @@ use std::{collections::HashMap, sync::Arc};
 use opentelemetry::KeyValue;
 use tokio::sync::Notify;
 
-use crate::{config::BotConfig, outbox::Store, policy::AdmissionPolicy};
+use crate::{
+    config::BotConfig,
+    outbox::{BreakerHandle, Store},
+    policy::AdmissionPolicy,
+};
 
 /// Shared state injected into every handler.
 #[derive(Clone)]
@@ -22,6 +26,8 @@ pub struct AppState {
     pub store: Store,
     /// Wake signals for each bot's dispatcher, keyed by bot id.
     pub notifies: Arc<HashMap<String, Arc<Notify>>>,
+    /// Read-only handles to each bot's live circuit breaker, keyed by bot id.
+    pub breakers: Arc<HashMap<String, BreakerHandle>>,
     /// Precomputed OpenTelemetry attributes keyed by bot id.
     pub bot_attrs: Arc<HashMap<String, [KeyValue; 1]>>,
     /// Bearer token for the admin routes; `None` means they are not
@@ -35,6 +41,11 @@ impl AppState {
     /// Look up a bot's config by id.
     pub fn bot(&self, id: &str) -> Option<&BotConfig> {
         self.bots.get(id)
+    }
+
+    /// Look up a bot's live circuit-breaker handle by id.
+    pub fn breaker(&self, id: &str) -> Option<&BreakerHandle> {
+        self.breakers.get(id)
     }
 
     /// Look up precomputed OpenTelemetry attributes for a bot id.

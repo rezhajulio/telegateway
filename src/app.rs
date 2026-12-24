@@ -80,6 +80,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .context("failed to build outbound HTTP client")?;
 
     let mut notifies = HashMap::new();
+    let mut breakers = HashMap::new();
     let mut dispatchers = Vec::new();
     for bot in &config.bots {
         let notify = Arc::new(Notify::new());
@@ -90,7 +91,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
             Duration::from_secs(config.circuit_breaker.cooldown_secs),
             Duration::from_secs(config.circuit_breaker.max_cooldown_secs),
         );
-        dispatchers.push(Arc::new(
+        let dispatcher = Arc::new(
             Dispatcher::new(
                 store.clone(),
                 http.clone(),
@@ -101,7 +102,9 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                 breaker,
             )
             .with_concurrency(config.outbox.delivery_concurrency),
-        ));
+        );
+        breakers.insert(bot.id.clone(), dispatcher.breaker_handle());
+        dispatchers.push(dispatcher);
     }
 
     let policy = AdmissionPolicy::new(&config.bots);
@@ -119,6 +122,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         http,
         store: store.clone(),
         notifies: Arc::new(notifies),
+        breakers: Arc::new(breakers),
         bot_attrs: Arc::new(bot_attrs),
         admin_token: config.admin.map(|a| a.token),
         max_pending: config.outbox.max_pending,
@@ -151,6 +155,8 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         Router::new()
             .route("/outbox", get(routes::admin::list_outbox))
             .route("/outbox/replay", post(routes::admin::replay))
+            .route("/outbox/requeue", post(routes::admin::requeue))
+            .route("/status", get(routes::admin::status))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 routes::admin::require_admin_auth,
@@ -185,7 +191,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
             let mut router = probe_routes.merge(webhook_routes);
             if state.admin_token.is_some() {
                 tracing::warn!(
-                    "admin routes (/outbox, /outbox/replay) are mounted on the public listener \
+                    "admin routes (/outbox, /outbox/replay, /outbox/requeue, /status) are mounted on the public listener \
                      because [admin] token is set but admin.listen is not; these endpoints are \
                      reachable by anyone who can reach `listen` — set a dedicated admin.listen \
                      to isolate them"
