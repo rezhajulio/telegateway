@@ -738,52 +738,78 @@ impl Store {
     }
 
     /// Requeue dead-lettered rows for `bot_id` back to `pending`, resetting
-    /// `attempts`, `next_attempt_at`, and `last_error`.
+    /// `attempts`, `next_attempt_at`, and `last_error`, and returning the
+    /// `update_id`s of the actually requeued rows ordered by outbox row `id`
+    /// ascending.
     ///
-    /// When `update_ids` is `Some`, requeues only dead rows whose `update_id`
-    /// is in the slice (an empty slice is a no-op returning `0`).
+    /// When `update_ids` is `Some`, deduplicates the input and requeues only
+    /// dead rows whose `update_id` is in the slice inside a single SQLite
+    /// transaction (an empty slice is a no-op returning an empty `Vec`).
     /// When `update_ids` is `None`, requeues up to `limit` oldest dead rows
-    /// (`ORDER BY id ASC`; a non-positive `limit` returns `0`).
+    /// (`ORDER BY id ASC`; a non-positive `limit` returns an empty `Vec`).
     pub async fn requeue_dead(
         &self,
         bot_id: &str,
         update_ids: Option<&[i64]>,
         limit: i64,
-    ) -> Result<u64, sqlx::Error> {
+    ) -> Result<Vec<i64>, sqlx::Error> {
+        match update_ids {
+            Some(ids) => self.requeue_dead_by_ids(bot_id, ids).await,
+            None => self.requeue_dead_limit(bot_id, limit).await,
+        }
+    }
+
+    async fn requeue_dead_by_ids(
+        &self,
+        bot_id: &str,
+        ids: &[i64],
+    ) -> Result<Vec<i64>, sqlx::Error> {
         const CHUNK_SIZE: usize = 500;
-        if let Some(ids) = update_ids {
-            if ids.is_empty() {
-                return Ok(0);
-            }
-            let mut total = 0u64;
-            for chunk in ids.chunks(CHUNK_SIZE) {
-                let mut builder = sqlx::QueryBuilder::new(
-                    "UPDATE outbox
-                     SET status = 'pending',
-                         attempts = 0,
-                         next_attempt_at = NULL,
-                         last_error = NULL
-                     WHERE bot_id = ",
-                );
-                builder
-                    .push_bind(bot_id)
-                    .push(" AND status = 'dead' AND update_id IN (");
-                let mut separated = builder.separated(", ");
-                for id in chunk {
-                    separated.push_bind(*id);
-                }
-                separated.push_unseparated(")");
-                let res = builder.build().execute(&self.pool).await?;
-                total += res.rows_affected();
-            }
-            return Ok(total);
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
 
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let mut tx = self.pool.begin().await?;
+        let mut requeued: Vec<(i64, i64)> = Vec::new();
+        for chunk in unique_ids.chunks(CHUNK_SIZE) {
+            let mut builder = sqlx::QueryBuilder::new(
+                "UPDATE outbox
+                 SET status = 'pending',
+                     attempts = 0,
+                     next_attempt_at = NULL,
+                     last_error = NULL
+                 WHERE bot_id = ",
+            );
+            builder
+                .push_bind(bot_id)
+                .push(" AND status = 'dead' AND update_id IN (");
+            let mut separated = builder.separated(", ");
+            for id in chunk {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(") RETURNING id, update_id");
+            let rows = builder.build().fetch_all(&mut *tx).await?;
+            requeued.extend(
+                rows.into_iter()
+                    .map(|r| (r.get::<i64, _>("id"), r.get::<i64, _>("update_id"))),
+            );
+        }
+        tx.commit().await?;
+
+        requeued.sort_by_key(|(id, _)| *id);
+        Ok(requeued.into_iter().map(|(_, uid)| uid).collect())
+    }
+
+    async fn requeue_dead_limit(&self, bot_id: &str, limit: i64) -> Result<Vec<i64>, sqlx::Error> {
         if limit <= 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
-        let res = sqlx::query(
+        let rows = sqlx::query(
             "UPDATE outbox
              SET status = 'pending',
                  attempts = 0,
@@ -795,13 +821,20 @@ impl Store {
                  WHERE bot_id = ? AND status = 'dead'
                  ORDER BY id ASC
                  LIMIT ?
-               )",
+               )
+             RETURNING id, update_id",
         )
         .bind(bot_id)
         .bind(limit)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(res.rows_affected())
+
+        let mut requeued: Vec<(i64, i64)> = rows
+            .into_iter()
+            .map(|r| (r.get::<i64, _>("id"), r.get::<i64, _>("update_id")))
+            .collect();
+        requeued.sort_by_key(|(id, _)| *id);
+        Ok(requeued.into_iter().map(|(_, uid)| uid).collect())
     }
 
     /// Outbox row counts per bot grouped by status, in a single query.
@@ -1210,12 +1243,18 @@ mod tests {
         store.mark_dead(cb[0].id, "400").await.unwrap();
 
         // Non-positive limit and empty update_ids are no-ops.
-        assert_eq!(store.requeue_dead("bot-a", None, 0).await.unwrap(), 0);
-        assert_eq!(store.requeue_dead("bot-a", Some(&[]), 10).await.unwrap(), 0);
+        assert_eq!(
+            store.requeue_dead("bot-a", None, 0).await.unwrap(),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            store.requeue_dead("bot-a", Some(&[]), 10).await.unwrap(),
+            Vec::<i64>::new()
+        );
 
         // Requeue oldest 2 dead rows for bot-a (update_ids 1 and 2).
-        let n = store.requeue_dead("bot-a", None, 2).await.unwrap();
-        assert_eq!(n, 2);
+        let requeued = store.requeue_dead("bot-a", None, 2).await.unwrap();
+        assert_eq!(requeued, vec![1, 2]);
         assert_eq!(store.status_of("bot-a", 1).await.unwrap(), "pending");
         assert_eq!(store.status_of("bot-a", 2).await.unwrap(), "pending");
         assert_eq!(store.status_of("bot-a", 3).await.unwrap(), "dead");
@@ -1234,17 +1273,43 @@ mod tests {
             assert_eq!(entry.last_error, None);
         }
 
-        // Requeue specific update_ids: includes dead (4), non-dead (5, 6, 7), and missing (999).
-        let n2 = store
-            .requeue_dead("bot-a", Some(&[4, 5, 6, 7, 999]), 0)
+        // Requeue specific update_ids: includes dead (4, duplicated), non-dead (5, 6, 7), and missing (999).
+        let requeued2 = store
+            .requeue_dead("bot-a", Some(&[4, 4, 5, 6, 7, 999]), 0)
             .await
             .unwrap();
-        assert_eq!(n2, 1);
+        assert_eq!(requeued2, vec![4]);
         assert_eq!(store.status_of("bot-a", 4).await.unwrap(), "pending");
         assert_eq!(store.status_of("bot-a", 3).await.unwrap(), "dead");
         assert_eq!(store.status_of("bot-a", 5).await.unwrap(), "delivered");
         assert_eq!(store.status_of("bot-a", 6).await.unwrap(), "in_flight");
         assert_eq!(store.status_of("bot-a", 7).await.unwrap(), "pending");
+
+        // Retrying the same update_ids is idempotent (row 4 is no longer dead).
+        let requeued_retry = store.requeue_dead("bot-a", Some(&[4]), 0).await.unwrap();
+        assert!(requeued_retry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn requeue_dead_by_ids_handles_duplicates_and_multiple_chunks_in_order() {
+        let (_dir, store) = fresh_store().await;
+        // Insert 505 dead rows in descending update_id order so row id order
+        // differs from update_id order, verifying deterministic id ASC ordering
+        // across chunks (> 500 IDs).
+        let expected: Vec<i64> = (1..=505).rev().collect();
+        for &uid in &expected {
+            store.insert("bot-a", uid, None, "{}").await.unwrap();
+            let claimed = store.claim_due("bot-a", 1).await.unwrap();
+            store.mark_dead(claimed[0].id, "400").await.unwrap();
+        }
+
+        // Pass IDs with duplicates and out-of-order entries.
+        let mut input: Vec<i64> = (1..=505).collect();
+        input.extend_from_slice(&[1, 250, 505, 9999]);
+
+        let requeued = store.requeue_dead("bot-a", Some(&input), 0).await.unwrap();
+        assert_eq!(requeued, expected);
+        assert_eq!(store.pending_total("bot-a").await.unwrap(), 505);
     }
 
     #[tokio::test]

@@ -89,9 +89,17 @@ so redeliveries of older updates are re-processed — at-least-once semantics.
 
 ### Dead letters
 
-Updates that exhaust their retries land in the dead-letter trail, listed
-via the admin API. See [docs/API.md](docs/API.md) for the full API
-reference: webhook ingress, probes, outbox listing, and replay.
+Updates that exhaust their retries land in the dead-letter trail, where they can
+be listed via `GET /outbox` (with `before_id` cursor pagination), replayed
+synchronously via `POST /outbox/replay`, or bulk-requeued via
+`POST /outbox/requeue`. Bulk requeue intentionally bypasses `outbox.max_pending`
+(which can cause webhook ingress to shed `503` until drained) and delivers
+requeued rows out of order relative to newer already-delivered updates for the
+same chat; `update_ids` mode is idempotent on retry, whereas `limit` mode is
+**not** idempotent on retry (a timeout-then-retry requeues the next batch, and
+the returned `update_ids` list serves as the audit trail). See
+[docs/API.md](docs/API.md) for the full API reference: webhook ingress, probes,
+outbox listing, replay, bulk requeue, and `/status`.
 
 ## Configuration
 
@@ -132,7 +140,7 @@ rate_limit_per_minute = 30
 | `circuit_breaker.failure_threshold` | Consecutive failures that trip the breaker (default `5`, min `1`). |
 | `circuit_breaker.cooldown_secs` | Pause before a recovery probe (default `60`, min `1`). |
 | `circuit_breaker.max_cooldown_secs` | Cap for doubling cooldown (default `600`, must be `>= cooldown_secs`). |
-| `admin.token`                | Bearer token for `/outbox/*` (min 32 printable non-whitespace ASCII chars). Route absent when unset. |
+| `admin.token`                | Bearer token for the admin API (`/outbox`, `/outbox/replay`, `/outbox/requeue`, `/status`; min 32 printable non-whitespace ASCII chars). Routes absent when unset. |
 | `admin.listen`               | Optional separate address for admin API; absent from public listener when set. |
 | `admin.tls`                  | Optional TLS override for `admin.listen` (requires `admin.listen`). Omitted: inherit top-level `[tls]`; `false`: plain HTTP; `true`: require inheriting `[tls]`; `[admin.tls]` table with `cert_path` and `key_path`: dedicated certificate and key. |
 | `otel.endpoint`              | OTLP/HTTP collector base URL for traces and metrics. Export off when unset. |

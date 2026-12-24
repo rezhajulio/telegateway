@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    outbox::{BreakerHandle, BreakerState, OUTBOX_STATUSES, OutboxCounts, deliver_payload},
+    outbox::{BreakerState, OUTBOX_STATUSES, OutboxCounts, deliver_payload},
     state::AppState,
     telegram,
 };
@@ -25,6 +25,7 @@ const MAX_REQUEUE_IDS: usize = 500;
 
 /// Query parameters for the outbox listing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListQuery {
     /// One of `pending`, `in_flight`, `delivered`, `dead`, `all`.
     /// Defaults to `dead`.
@@ -218,7 +219,8 @@ pub struct RequeueRequest {
 struct RequeueResponse {
     ok: bool,
     bot_id: String,
-    requeued: u64,
+    requeued: usize,
+    update_ids: Vec<i64>,
 }
 
 /// Bulk-requeue dead-lettered updates for a bot back to `pending` so the
@@ -272,19 +274,32 @@ pub async fn requeue(State(state): State<AppState>, body: Bytes) -> Response {
         (None, None) => (None, DEFAULT_REQUEUE_LIMIT),
     };
 
-    let requeued = match state.store.requeue_dead(&bot.id, update_ids, limit).await {
-        Ok(n) => n,
+    let mode = if update_ids.is_some() {
+        "update_ids"
+    } else {
+        "limit"
+    };
+
+    let requeued_ids = match state.store.requeue_dead(&bot.id, update_ids, limit).await {
+        Ok(ids) => ids,
         Err(err) => {
             tracing::error!(bot_id = %bot.id, error = %err, "failed to requeue dead letters");
             return (StatusCode::INTERNAL_SERVER_ERROR, "outbox unavailable").into_response();
         }
     };
 
+    let requeued = requeued_ids.len();
     if requeued > 0 {
         if let Some(notify) = state.notifies.get(&bot.id) {
             notify.notify_one();
         }
-        tracing::info!(bot_id = %bot.id, requeued, "requeued dead-letter updates");
+        tracing::info!(
+            bot_id = %bot.id,
+            mode,
+            requeued,
+            update_ids = ?requeued_ids,
+            "requeued dead-letter updates"
+        );
     }
 
     (
@@ -293,6 +308,7 @@ pub async fn requeue(State(state): State<AppState>, body: Bytes) -> Response {
             ok: true,
             bot_id: bot.id.clone(),
             requeued,
+            update_ids: requeued_ids,
         }),
     )
         .into_response()
@@ -304,9 +320,28 @@ struct StatusResponse {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportedBreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+    Unknown,
+}
+
+impl From<BreakerState> for ReportedBreakerState {
+    fn from(state: BreakerState) -> Self {
+        match state {
+            BreakerState::Closed => Self::Closed,
+            BreakerState::Open => Self::Open,
+            BreakerState::HalfOpen => Self::HalfOpen,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct BotStatus {
     bot_id: String,
-    breaker: BreakerState,
+    breaker: ReportedBreakerState,
     outbox: OutboxCounts,
 }
 
@@ -330,10 +365,16 @@ pub async fn status(State(state): State<AppState>) -> Response {
     let bots = bot_ids
         .into_iter()
         .map(|bot_id| {
-            let breaker = state
-                .breaker(bot_id)
-                .map(BreakerHandle::state)
-                .unwrap_or(BreakerState::Closed);
+            let breaker = match state.breaker(bot_id) {
+                Some(handle) => ReportedBreakerState::from(handle.state()),
+                None => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        "missing circuit-breaker handle in AppState.breakers; reporting breaker state as unknown"
+                    );
+                    ReportedBreakerState::Unknown
+                }
+            };
             let outbox = counts.get(bot_id).copied().unwrap_or_default();
             BotStatus {
                 bot_id: bot_id.clone(),

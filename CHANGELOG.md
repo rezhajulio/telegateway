@@ -18,14 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PartialEq`/`Eq` derives on `TlsConfig`.
 - Cursor pagination on `GET /outbox` via the optional `before_id` query parameter
   (backed by `Store::list_before`), keeping `Store::list` backwards compatible.
-- `POST /outbox/requeue` (backed by `Store::requeue_dead`) to bulk-requeue
-  dead-lettered rows for a bot by `limit` (default `100`, `1..=500`) or by
-  explicit `update_ids` (`1..=500`), resetting `attempts`, `next_attempt_at`,
-  and `last_error`, and waking the bot's dispatcher.
+- `POST /outbox/requeue` (backed by `Store::requeue_dead`, returning the
+  requeued `Vec<i64>` via SQLite `RETURNING`) to bulk-requeue dead-lettered rows
+  for a bot by `limit` (default `100`, `1..=500`) or by explicit `update_ids`
+  (`1..=500`), resetting `attempts`, `next_attempt_at`, and `last_error`, waking
+  the bot's dispatcher, and returning the requeued `update_ids` list as an audit
+  trail.
 - `GET /status` (backed by `Store::status_counts`, `OutboxCounts`,
   `BreakerState`, `BreakerHandle`, and `Dispatcher::breaker_handle` /
   `Dispatcher::breaker_state`) returning a sorted per-bot operational snapshot
-  of live circuit-breaker state and per-status outbox row counts.
+  of live circuit-breaker state (`closed`, `open`, `half_open`, or `unknown` if
+  a breaker handle is omitted) and per-status outbox row counts.
 
 ### Changed
 
@@ -35,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AppState::breaker(&self, id)` helper); library callers constructing
   `AppState` literally must supply it.
 - **Breaking:** `routes::admin::ListQuery` added a public `before_id: Option<i64>`
-  field; library callers constructing `ListQuery` literally must supply it.
+  field and `#[serde(deny_unknown_fields)]` so unknown query parameters on
+  `GET /outbox` return `400 Bad Request` instead of being silently ignored;
+  library callers constructing `ListQuery` literally must supply `before_id`.
 
 ## [0.3.0] - 2026-12-24
 

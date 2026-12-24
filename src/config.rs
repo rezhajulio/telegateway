@@ -294,7 +294,8 @@ impl<'de> Deserialize<'de> for AdminTlsConfig {
     }
 }
 
-/// Admin API settings. The token guards the `/outbox/*` routes.
+/// Admin API settings. The token guards `/outbox`, `/outbox/replay`,
+/// `/outbox/requeue`, and `/status`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {

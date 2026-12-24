@@ -882,6 +882,24 @@ async fn admin_on_separate_router_when_admin_listen_set() {
         assert_eq!(resp_pub.status(), StatusCode::NOT_FOUND);
     }
 
+    // Separate admin listener must enforce bearer auth on all admin endpoints
+    // (including /status and /outbox/requeue) before body parsing.
+    for req in [
+        admin_get("/status", None),
+        admin_get("/status", Some("wrong")),
+        admin_post("/outbox/requeue", None, json!({"bot_id": "demo"})),
+        admin_post("/outbox/requeue", Some("wrong"), json!({"bot_id": "demo"})),
+        Request::builder()
+            .method("POST")
+            .uri("/outbox/requeue")
+            .header("content-type", "application/json")
+            .body(Body::from("not valid json"))
+            .unwrap(),
+    ] {
+        let resp_unauth = admin_router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
     for req in [
         admin_get("/outbox", Some(ADMIN_SECRET)),
         admin_post(
@@ -984,10 +1002,13 @@ async fn outbox_list_cursor_pagination_and_validation() {
     assert_eq!(s4, StatusCode::OK);
     assert_eq!(p4, json!([]));
 
-    // Non-positive before_id is rejected with 400.
+    // Non-positive / non-numeric before_id and unknown query params are rejected with 400.
     for bad in [
         "/outbox?status=pending&before_id=0",
         "/outbox?status=pending&before_id=-5",
+        "/outbox?status=pending&before_id=abc",
+        "/outbox?before=123",
+        "/outbox?status=pending&unknown_param=1",
     ] {
         let resp = built
             .router
@@ -1155,7 +1176,10 @@ rate_limit_per_minute = 30
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, json!({"ok": true, "bot_id": "demo", "requeued": 2}));
+    assert_eq!(
+        body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 2, "update_ids": [101, 102]})
+    );
 
     let (st, pending) = read_json(
         built.router.clone(),
@@ -1202,12 +1226,15 @@ rate_limit_per_minute = 30
         admin_post(
             "/outbox/requeue",
             Some(ADMIN_SECRET),
-            json!({"bot_id": "demo", "update_ids": [104, 101, 999]}),
+            json!({"bot_id": "demo", "update_ids": [104, 104, 101, 999]}),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, json!({"ok": true, "bot_id": "demo", "requeued": 1}));
+    assert_eq!(
+        body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 1, "update_ids": [104]})
+    );
 
     let delivered_104 = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
         .await
@@ -1224,6 +1251,22 @@ rate_limit_per_minute = 30
         "delivered"
     );
     assert_eq!(built.store.status_of("demo", 103).await.unwrap(), "dead");
+
+    // Retrying the same update_ids is idempotent (104 is already delivered).
+    let (st, retry_body) = read_json(
+        built.router.clone(),
+        admin_post(
+            "/outbox/requeue",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo", "update_ids": [104]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        retry_body,
+        json!({"ok": true, "bot_id": "demo", "requeued": 0, "update_ids": []})
+    );
 }
 
 #[tokio::test]
@@ -1363,6 +1406,73 @@ webhook_secret = "{SECRET}"
                 {
                     "bot_id": "zeta",
                     "breaker": "closed",
+                    "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
+                }
+            ]
+        })
+    );
+}
+
+#[tokio::test]
+async fn status_reports_unknown_breaker_when_handle_is_missing() {
+    use std::{collections::HashMap, sync::Arc};
+    use telegateway::{outbox::Store, policy::AdmissionPolicy, routes::admin, state::AppState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("outbox.db");
+    let store = Store::open(db.to_str().unwrap()).await.unwrap();
+    let cfg = telegateway::config::load_from_str(&format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{}"
+
+[admin]
+token = "{ADMIN_SECRET}"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:9999/webhook"
+webhook_secret = "{SECRET}"
+"#,
+        db.to_str().unwrap()
+    ))
+    .unwrap();
+
+    let policy = AdmissionPolicy::new(&cfg.bots);
+    let bots: HashMap<String, _> = cfg.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
+    let state = AppState {
+        bots: Arc::new(bots),
+        policy,
+        http: reqwest::Client::new(),
+        store,
+        notifies: Arc::new(HashMap::new()),
+        // Deliberately omit breaker wiring to verify `/status` reports "unknown"
+        // instead of silently masking the missing handle as "closed".
+        breakers: Arc::new(HashMap::new()),
+        bot_attrs: Arc::new(HashMap::new()),
+        admin_token: Some(ADMIN_SECRET.to_owned()),
+        max_pending: 10_000,
+    };
+
+    let router = axum::Router::new()
+        .route("/status", axum::routing::get(admin::status))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin::require_admin_auth,
+        ))
+        .with_state(state);
+
+    let (st, body) = read_json(router, admin_get("/status", Some(ADMIN_SECRET))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "bots": [
+                {
+                    "bot_id": "demo",
+                    "breaker": "unknown",
                     "outbox": { "pending": 0, "in_flight": 0, "delivered": 0, "dead": 0 }
                 }
             ]
