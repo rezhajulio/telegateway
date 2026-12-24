@@ -990,17 +990,22 @@ async fn per_bot_delivery_timeout_secs_aborts_slow_downstream() {
 
 #[tokio::test]
 async fn downstream_secret_sends_valid_signature_and_omits_when_unset() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Option<String>, String)>();
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Option<String>, Option<String>, String)>();
     let router = axum::Router::new().route(
         "/webhook",
         axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
             let tx = tx.clone();
             async move {
+                let ts = headers
+                    .get("x-telegateway-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let sig = headers
                     .get("x-telegateway-signature")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let _ = tx.send((sig, body));
+                let _ = tx.send((ts, sig, body));
                 axum::http::StatusCode::OK
             }
         }),
@@ -1013,27 +1018,46 @@ async fn downstream_secret_sends_valid_signature_and_omits_when_unset() {
     let downstream_url = format!("http://{addr}/webhook");
     let client = test_http_client();
     let payload = r#"{"update_id":555,"message":{"text":"signed"}}"#;
+    let secret = "s3cr3t-signing-key-at-least-32-chars!";
 
-    // 1. With downstream_secret set: X-Telegateway-Signature matches sign_downstream_payload.
+    // 1. With downstream_secret set: X-Telegateway-Timestamp is a recent Unix
+    //    timestamp and X-Telegateway-Signature matches sign_downstream_payload.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let mut signed_bot = test_bot(downstream_url.clone());
-    signed_bot.downstream_secret = Some("s3cr3t-signing-key!".to_owned());
+    signed_bot.downstream_secret = Some(secret.to_owned());
     let status = deliver_payload(&client, &signed_bot, 555, payload)
         .await
         .unwrap();
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     assert_eq!(status, axum::http::StatusCode::OK);
-    let (sig, received_body) = rx.recv().await.unwrap();
+    let (ts_hdr, sig, received_body) = rx.recv().await.unwrap();
     assert_eq!(received_body, payload);
+    let ts: i64 = ts_hdr
+        .expect("x-telegateway-timestamp header must be present")
+        .parse()
+        .expect("x-telegateway-timestamp must be integer Unix seconds");
+    assert!(
+        (before - 1..=after + 1).contains(&ts),
+        "timestamp {ts} outside expected window [{before}, {after}]"
+    );
     let expected =
-        telegateway::outbox::sign_downstream_payload("s3cr3t-signing-key!", 555, payload);
+        telegateway::outbox::sign_downstream_payload(secret, &signed_bot.id, ts, 555, payload);
     assert_eq!(sig.as_deref(), Some(expected.as_str()));
 
-    // 2. With downstream_secret unset: X-Telegateway-Signature header is omitted.
+    // 2. With downstream_secret unset: BOTH signature and timestamp headers are omitted.
     let unsigned_bot = test_bot(downstream_url);
     let status = deliver_payload(&client, &unsigned_bot, 556, payload)
         .await
         .unwrap();
     assert_eq!(status, axum::http::StatusCode::OK);
-    let (sig_none, received_body2) = rx.recv().await.unwrap();
+    let (ts_none, sig_none, received_body2) = rx.recv().await.unwrap();
     assert_eq!(received_body2, payload);
+    assert_eq!(ts_none, None);
     assert_eq!(sig_none, None);
 }

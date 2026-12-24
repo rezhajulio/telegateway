@@ -15,7 +15,9 @@ use tokio::sync::Notify;
 
 use crate::{config::BotConfig, metrics::MetricsRegistry};
 
-use super::{BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis};
+use super::{
+    BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis, now_secs,
+};
 
 fn decision_gauge_state(decision: &Decision) -> u8 {
     match decision {
@@ -102,15 +104,25 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 }
 
 /// Compute the downstream `X-Telegateway-Signature` header value for a payload
-/// using HMAC-SHA256 over `"{update_id}.{payload}"`.
+/// using HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{payload}"`.
 ///
 /// Streams the message directly into `aws_lc_rs::hmac::Context` to avoid
 /// allocating an extra copy of large (up to 1 MiB) payloads, and returns a
 /// lowercase hex-encoded digest prefixed with `"sha256="`.
-pub fn sign_downstream_payload(secret: &str, update_id: i64, payload: &str) -> String {
+pub fn sign_downstream_payload(
+    secret: &str,
+    bot_id: &str,
+    timestamp: i64,
+    update_id: i64,
+    payload: &str,
+) -> String {
     const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes());
     let mut ctx = aws_lc_rs::hmac::Context::with_key(&key);
+    ctx.update(bot_id.as_bytes());
+    ctx.update(b".");
+    ctx.update(timestamp.to_string().as_bytes());
+    ctx.update(b".");
     ctx.update(update_id.to_string().as_bytes());
     ctx.update(b".");
     ctx.update(payload.as_bytes());
@@ -146,8 +158,11 @@ pub async fn deliver_payload(
         .header("x-telegateway-bot", &bot.id)
         .header("x-telegateway-update-id", update_id.to_string());
     if let Some(secret) = &bot.downstream_secret {
-        let sig = sign_downstream_payload(secret, update_id, payload);
-        req = req.header("x-telegateway-signature", sig);
+        let timestamp = now_secs();
+        let sig = sign_downstream_payload(secret, &bot.id, timestamp, update_id, payload);
+        req = req
+            .header("x-telegateway-timestamp", timestamp.to_string())
+            .header("x-telegateway-signature", sig);
     }
     let resp = req
         .body(payload.to_owned())
@@ -1095,12 +1110,27 @@ mod tests {
 
     #[test]
     fn sign_downstream_payload_matches_known_hmac_sha256_vector() {
-        // Independently verified with Python hmac.new(b"my-downstream-secret", b"42.{\"update_id\":42}", hashlib.sha256).hexdigest()
-        let sig = super::sign_downstream_payload("my-downstream-secret", 42, r#"{"update_id":42}"#);
+        // Independently verified with Python:
+        // hmac.new(b"0123456789abcdef0123456789abcdef",
+        //          b"demo.1700000000.42.{\"update_id\":42}",
+        //          hashlib.sha256).hexdigest()
+        let secret = "0123456789abcdef0123456789abcdef";
+        let payload = r#"{"update_id":42}"#;
+        let sig = super::sign_downstream_payload(secret, "demo", 1_700_000_000, 42, payload);
         assert_eq!(
             sig,
-            "sha256=840a9436990e48d979d137610252f29dc307f02256b52a0b7becd05c18b7923f"
+            "sha256=ae1012b39d758ed7aaad20d5ed96952beced66e597293f0e401f3925b696127d"
         );
         assert_eq!(sig.len(), 7 + 64);
+
+        // Changing bot_id or timestamp must change the MAC.
+        assert_ne!(
+            sig,
+            super::sign_downstream_payload(secret, "other", 1_700_000_000, 42, payload)
+        );
+        assert_ne!(
+            sig,
+            super::sign_downstream_payload(secret, "demo", 1_700_000_001, 42, payload)
+        );
     }
 }

@@ -116,10 +116,11 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   with a 5s connect timeout, a 25s default total timeout (overridable per bot
   via `bots[].delivery_timeout_secs`, 1–300s), no redirect following, the
   gateway correlation headers, and (when `bots[].downstream_secret` is set)
-  `X-Telegateway-Signature`. Inbound request timeout yields status 504;
-  downstream delivery timeouts are retried in the outbox (or return 502 on
-  admin replay). Delivery errors strip downstream and Telegram URLs to
-  prevent credential leaks.
+  `X-Telegateway-Timestamp` and `X-Telegateway-Signature`. Inbound request
+  timeout yields status 504 (note that synchronous `POST /outbox/replay` runs
+  under this 30s inbound timeout); downstream delivery timeouts are retried in
+  the outbox (or return 502 on admin replay). Delivery errors strip downstream
+  and Telegram URLs to prevent credential leaks.
 - **Downstream status**: 4xx responses (except 408, 425, 429) dead-letter
   immediately and do not trip the circuit breaker. `Retry-After` headers on
   429 and 503 are honored.
@@ -198,11 +199,13 @@ Bots without a token are skipped.
 - The gateway adds `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers
   downstream so bots can correlate and deduplicate (`update_id` is unique per
   bot).
-- Optional downstream authentication: when `bots[].downstream_secret` is
-  configured, outbound deliveries (including `/outbox/replay`) carry
+- Optional downstream authentication: when `bots[].downstream_secret`
+  (32–256 printable non-whitespace ASCII characters) is configured, every
+  outbound delivery attempt (including retries and `/outbox/replay`) carries
+  `X-Telegateway-Timestamp` (fresh Unix epoch seconds) and
   `X-Telegateway-Signature: sha256=<hex>`, an HMAC-SHA256 (`aws-lc-rs`) over
-  `"{update_id}.{raw_body}"`. `downstream_secret` is redacted in `Debug`
-  output alongside `bot_token` and `webhook_secret`.
+  `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`. `downstream_secret` is
+  redacted in `Debug` output alongside `bot_token` and `webhook_secret`.
 - Outbound TLS uses Rustls (`aws-lc-rs`) with the platform certificate verifier; no OpenSSL dependency.
 
 ## 10. Observability

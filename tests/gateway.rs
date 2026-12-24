@@ -2144,3 +2144,115 @@ webhook_secret = "{SECRET}"
         .unwrap();
     assert_eq!(d2.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn per_bot_delivery_concurrency_wires_through_build_router() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    let fast_barrier = Arc::new(Barrier::new(4));
+    let serial_in_flight = Arc::new(AtomicUsize::new(0));
+    let serial_peak = Arc::new(AtomicUsize::new(0));
+
+    let b = fast_barrier.clone();
+    let cur = serial_in_flight.clone();
+    let peak = serial_peak.clone();
+    let downstream_router = axum::Router::new()
+        .route(
+            "/fast",
+            axum::routing::post(move || {
+                let b = b.clone();
+                async move {
+                    // Only completes when all 4 requests are in flight simultaneously.
+                    tokio::time::timeout(Duration::from_secs(5), b.wait())
+                        .await
+                        .expect("expected 4 concurrent deliveries for bot `fast`");
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/serial",
+            axum::routing::post(move || {
+                let cur = cur.clone();
+                let peak = peak.clone();
+                async move {
+                    let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, downstream_router).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+delivery_concurrency = 1
+
+[[bots]]
+id = "fast"
+downstream_url = "http://{addr}/fast"
+webhook_secret = "{SECRET}"
+delivery_concurrency = 4
+
+[[bots]]
+id = "serial"
+downstream_url = "http://{addr}/serial"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let config = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(config).await.unwrap();
+
+    // Enqueue 4 updates across 4 distinct chats for each bot.
+    for i in 1..=4 {
+        let r_fast = built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/fast", update(i, i)))
+            .await
+            .unwrap();
+        assert_eq!(r_fast.status(), StatusCode::OK);
+
+        let r_serial = built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/serial", update(i, i)))
+            .await
+            .unwrap();
+        assert_eq!(r_serial.status(), StatusCode::OK);
+    }
+
+    let fast_disp = built
+        .dispatchers
+        .iter()
+        .find(|d| d.bot_id() == "fast")
+        .expect("fast dispatcher");
+    let serial_disp = built
+        .dispatchers
+        .iter()
+        .find(|d| d.bot_id() == "serial")
+        .expect("serial dispatcher");
+
+    assert_eq!(fast_disp.drain_once().await, 4);
+    assert_eq!(serial_disp.drain_once().await, 4);
+    assert_eq!(
+        serial_peak.load(Ordering::SeqCst),
+        1,
+        "bot without override must inherit global outbox.delivery_concurrency = 1"
+    );
+}

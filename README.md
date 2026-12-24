@@ -80,15 +80,26 @@ retries; a downed bot no longer produces a `502`. Ingress verifies the bot
 and secret before parsing the body, storing and forwarding the exact raw
 bytes Telegram sent without re-serialization. Rate limiting keys on the chat
 or, when absent, the sending user; duplicate updates are checked before quota
-is consumed, and limiter state is pruned hourly. Forwarded requests carry
-`X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers, plus an optional
-`X-Telegateway-Signature` (`sha256=<hex>` HMAC-SHA256 over `"{update_id}.{raw_body}"`)
-when `bots[].downstream_secret` is configured. Delivery is
-at-least-once and preserves per-chat order (with configurable
-`outbox.delivery_concurrency` across different chats, overridable per bot); downstream bots must
-deduplicate on `update_id`. Dedupe window equals delivered-row
-retention: rows are pruned after `outbox.delivered_retention_days` (default `7`),
-so redeliveries of older updates are re-processed — at-least-once semantics.
+is consumed, and limiter state is pruned hourly. When
+`bots[].global_rate_limit_per_minute` rejects a request after the per-chat
+limiter admitted it, that request still consumes a per-chat token (intentional
+ordering so a single spamming chat cannot exhaust the bot's global bucket).
+Forwarded requests carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id`
+headers; when `bots[].downstream_secret` is configured, every delivery attempt
+(including retries and `/outbox/replay`) also carries `X-Telegateway-Timestamp`
+(fresh Unix epoch seconds) and `X-Telegateway-Signature` (`sha256=<hex>`
+HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`), and both are
+omitted when unset. Downstream verifiers should require both headers, reject
+timestamps outside an acceptable skew window (e.g., ±5 minutes), recompute the
+HMAC over `"{X-Telegateway-Bot}.{X-Telegateway-Timestamp}.{update_id}.{raw_body}"`
+and compare in constant time, use a unique `downstream_secret` per bot, and
+deduplicate on `(bot_id, update_id)` (note that ad-hoc `POST /outbox/replay`
+with a JSON `payload` signs the reserialized JSON body actually transmitted on
+the wire). Delivery is at-least-once and preserves per-chat order (with
+configurable `outbox.delivery_concurrency` across different chats, overridable
+per bot). Dedupe window equals delivered-row retention: rows are pruned after
+`outbox.delivered_retention_days` (default `7`), so redeliveries of older
+updates are re-processed — at-least-once semantics.
 
 ### Dead letters
 
@@ -155,12 +166,12 @@ rate_limit_per_minute = 30
 | `bots[].downstream_url`      | Internal bot endpoint receiving the forwarded update.       |
 | `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. |
 | `bots[].rate_limit_per_minute` | Per-chat token-bucket quota (default `30`).                |
-| `bots[].rate_limit_burst`    | Optional per-chat burst cap (min `1`). Defaults to `rate_limit_per_minute`. |
-| `bots[].global_rate_limit_per_minute` | Optional aggregate rate limit across all chats for this bot (min `1`). Checked after the per-chat bucket so one spamming chat cannot burn global quota. |
-| `bots[].delivery_timeout_secs` | Optional per-bot downstream HTTP delivery timeout in seconds (`1`–`300`, default `25`). |
+| `bots[].rate_limit_burst`    | Optional per-chat burst cap (`1`–`rate_limit_per_minute`). Defaults to `rate_limit_per_minute`. |
+| `bots[].global_rate_limit_per_minute` | Optional aggregate rate limit across all chats for this bot (min `1`). Checked after the per-chat bucket (a global rejection still consumes a per-chat token so one spamming chat cannot exhaust the bot's global bucket). |
+| `bots[].delivery_timeout_secs` | Optional per-bot downstream HTTP delivery timeout in seconds (`1`–`300`, default `25`). Async outbox delivery honors the full timeout; `POST /outbox/replay` runs synchronously under the 30s inbound request `TimeoutLayer`, so values `> 25` may return `504` on slow replays. |
 | `bots[].delivery_concurrency` | Optional per-bot override for `outbox.delivery_concurrency` (`1`–`64`). |
 | `bots[].max_pending`         | Optional per-bot override for `outbox.max_pending` (min `1`). |
-| `bots[].downstream_secret`   | Optional shared secret (`1`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{update_id}.{raw_body}"`) on outbound requests. |
+| `bots[].downstream_secret`   | Optional unique per-bot shared secret (`32`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`) on every outbound attempt. |
 | `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook`. When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. Validated for `[a-z0-9_]` syntax; unrecognized names log a `WARN` on startup and are still forwarded for Bot API forward-compatibility (check logs for typos). |
 
 Set `RUST_LOG` to control log verbosity, e.g. `RUST_LOG=telegateway=debug`.

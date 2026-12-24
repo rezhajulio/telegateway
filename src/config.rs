@@ -72,8 +72,9 @@ pub struct BotConfig {
     /// (all except chat_member, message_reaction, message_reaction_count), pass `[]`.
     #[serde(default)]
     pub allowed_updates: Option<Vec<String>>,
-    /// Optional burst cap for the per-chat rate limiter (`>= 1`). When unset,
-    /// the burst defaults to `rate_limit_per_minute`.
+    /// Optional burst cap for the per-chat rate limiter
+    /// (`1..=rate_limit_per_minute`). When unset, the burst defaults to
+    /// `rate_limit_per_minute`.
     #[serde(default)]
     pub rate_limit_burst: Option<u32>,
     /// Optional aggregate rate limit across all chats for this bot, refilled
@@ -91,8 +92,8 @@ pub struct BotConfig {
     #[serde(default)]
     pub max_pending: Option<u64>,
     /// Optional shared secret used to sign outbound downstream requests with
-    /// an `X-Telegateway-Signature: sha256=<hex>` HMAC-SHA256 header
-    /// (1-256 printable non-whitespace ASCII characters).
+    /// `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>`
+    /// HMAC-SHA256 headers (32-256 printable non-whitespace ASCII characters).
     #[serde(default)]
     pub downstream_secret: Option<String>,
 }
@@ -498,11 +499,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             }
         }
         if let Some(burst) = bot.rate_limit_burst
-            && burst == 0
+            && (burst == 0 || burst > bot.rate_limit_per_minute)
         {
             return Err(ConfigError::Validation(format!(
-                "bot `{}`: `rate_limit_burst` must be at least 1",
-                bot.id
+                "bot `{}`: `rate_limit_burst` must be between 1 and `rate_limit_per_minute` ({})",
+                bot.id, bot.rate_limit_per_minute
             )));
         }
         if let Some(global_limit) = bot.global_rate_limit_per_minute
@@ -541,7 +542,7 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             && !is_valid_downstream_secret(secret)
         {
             return Err(ConfigError::Validation(format!(
-                "bot `{}`: `downstream_secret` must contain 1-256 printable non-whitespace ASCII characters",
+                "bot `{}`: `downstream_secret` must contain 32-256 printable non-whitespace ASCII characters",
                 bot.id
             )));
         }
@@ -728,7 +729,7 @@ fn is_valid_webhook_secret(secret: &str) -> bool {
 }
 
 fn is_valid_downstream_secret(secret: &str) -> bool {
-    (1..=256).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic())
+    (32..=256).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Known Telegram Update types per Bot API 10.3 specification.
@@ -1654,10 +1655,11 @@ downstream_secret = "downstream-hmac-secret-value-98765"
 
     #[test]
     fn parses_valid_per_bot_overrides() {
+        let secret = "hmac-key!@#12345678901234567890123456";
         let text = format!(
             "{}\nrate_limit_burst = 5\nglobal_rate_limit_per_minute = 120\n\
              delivery_timeout_secs = 45\ndelivery_concurrency = 8\nmax_pending = 500\n\
-             downstream_secret = \"hmac-key!@#123\"\n",
+             downstream_secret = \"{secret}\"\n",
             valid_toml()
         );
         let config = load_from_str(&text).unwrap();
@@ -1667,7 +1669,7 @@ downstream_secret = "downstream-hmac-secret-value-98765"
         assert_eq!(bot.delivery_timeout_secs, Some(45));
         assert_eq!(bot.delivery_concurrency, Some(8));
         assert_eq!(bot.max_pending, Some(500));
-        assert_eq!(bot.downstream_secret.as_deref(), Some("hmac-key!@#123"));
+        assert_eq!(bot.downstream_secret.as_deref(), Some(secret));
     }
 
     #[test]
@@ -1713,16 +1715,24 @@ downstream_secret = "downstream-hmac-secret-value-98765"
 
     #[test]
     fn validates_bot_rate_limit_burst_and_global_limit() {
-        let ok = format!(
-            "{}\nrate_limit_burst = 1\nglobal_rate_limit_per_minute = 1\n",
-            valid_toml()
-        );
-        load_from_str(&ok).unwrap();
+        // valid_toml() has rate_limit_per_minute = 30.
+        // Lower bound (1) and upper bound (== rate_limit_per_minute) both pass.
+        for ok_burst in [1, 30] {
+            let ok = format!(
+                "{}\nrate_limit_burst = {ok_burst}\nglobal_rate_limit_per_minute = 1\n",
+                valid_toml()
+            );
+            load_from_str(&ok).unwrap();
+        }
 
-        let bad_burst = format!("{}\nrate_limit_burst = 0\n", valid_toml());
-        assert!(
-            matches!(load_from_str(&bad_burst), Err(ConfigError::Validation(msg)) if msg.contains("rate_limit_burst"))
-        );
+        // 0 and rate_limit_per_minute + 1 both fail.
+        for bad_burst in [0, 31] {
+            let text = format!("{}\nrate_limit_burst = {bad_burst}\n", valid_toml());
+            assert!(
+                matches!(load_from_str(&text), Err(ConfigError::Validation(msg)) if msg.contains("rate_limit_burst")),
+                "expected rate_limit_burst={bad_burst} to fail"
+            );
+        }
 
         let bad_global = format!("{}\nglobal_rate_limit_per_minute = 0\n", valid_toml());
         assert!(
@@ -1732,20 +1742,27 @@ downstream_secret = "downstream-hmac-secret-value-98765"
 
     #[test]
     fn validates_bot_downstream_secret() {
-        // 1 char and 256 printable ASCII chars succeed.
-        let one = format!("{}\ndownstream_secret = \"x\"\n", valid_toml());
-        load_from_str(&one).unwrap();
+        // 32 and 256 printable non-whitespace ASCII chars succeed.
+        let min = "k".repeat(32);
+        let min_toml = format!("{}\ndownstream_secret = \"{min}\"\n", valid_toml());
+        load_from_str(&min_toml).unwrap();
         let max = "k".repeat(256);
         let max_toml = format!("{}\ndownstream_secret = \"{max}\"\n", valid_toml());
         load_from_str(&max_toml).unwrap();
 
-        // Empty, whitespace, non-ASCII, and >256 chars fail.
+        // Empty, 31 chars, whitespace, non-ASCII, and >256 chars fail.
+        let short_31 = "k".repeat(31);
+        let with_space = format!("has space{}", "k".repeat(25));
+        let with_tab = format!("tab\there{}", "k".repeat(25));
+        let non_ascii = format!("non-ascii-é{}", "k".repeat(25));
+        let too_long = "k".repeat(257);
         for bad in [
             "",
-            "has space",
-            "tab\there",
-            "non-ascii-é",
-            &"k".repeat(257),
+            short_31.as_str(),
+            with_space.as_str(),
+            with_tab.as_str(),
+            non_ascii.as_str(),
+            too_long.as_str(),
         ] {
             let text = format!(
                 "{}\ndownstream_secret = {}\n",

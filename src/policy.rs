@@ -44,8 +44,8 @@ impl AdmissionPolicy {
                 .expect("rate_limit_per_minute validated to be >= 1");
             let mut quota = Quota::per_minute(per_minute);
             if let Some(burst) = bot.rate_limit_burst {
-                let burst =
-                    NonZeroU32::new(burst.max(1)).expect("rate_limit_burst validated to be >= 1");
+                let burst = NonZeroU32::new(burst.clamp(1, per_minute.get()))
+                    .expect("rate_limit_burst clamped to 1..=per_minute");
                 quota = quota.allow_burst(burst);
             }
             let global = bot.global_rate_limit_per_minute.map(|limit| {
