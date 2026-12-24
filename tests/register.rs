@@ -47,6 +47,12 @@ fn test_bot() -> BotConfig {
         webhook_secret: "s3cret".to_owned(),
         rate_limit_per_minute: 30,
         allowed_updates: None,
+        rate_limit_burst: None,
+        global_rate_limit_per_minute: None,
+        delivery_timeout_secs: None,
+        delivery_concurrency: None,
+        max_pending: None,
+        downstream_secret: None,
     }
 }
 

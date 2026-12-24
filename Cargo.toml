@@ -27,6 +27,7 @@ test = false
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 clap = { version = "4", features = ["derive"] }

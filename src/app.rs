@@ -54,11 +54,22 @@ pub struct BuiltApp {
 ///   concurrency guard and load shedder so orchestrator liveness checks
 ///   remain responsive under webhook traffic spikes.
 pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
-    if config.outbox.in_flight_max_age_secs <= 25 {
+    let max_delivery_timeout_secs = config
+        .bots
+        .iter()
+        .map(|b| {
+            b.delivery_timeout_secs
+                .unwrap_or(crate::config::DEFAULT_DELIVERY_TIMEOUT_SECS)
+        })
+        .max()
+        .unwrap_or(crate::config::DEFAULT_DELIVERY_TIMEOUT_SECS);
+    if config.outbox.in_flight_max_age_secs <= max_delivery_timeout_secs {
         tracing::warn!(
             in_flight_max_age_secs = config.outbox.in_flight_max_age_secs,
-            "outbox.in_flight_max_age_secs is at or below the 25s downstream delivery timeout; \
-             slow deliveries may be requeued and duplicated while still in flight"
+            max_delivery_timeout_secs,
+            "outbox.in_flight_max_age_secs is at or below the maximum effective downstream \
+             delivery timeout ({max_delivery_timeout_secs}s); slow deliveries may be requeued \
+             and duplicated while still in flight"
         );
     }
     for (bot_id, update_type) in config.unknown_allowed_updates() {
@@ -104,7 +115,10 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                 notify,
                 breaker,
             )
-            .with_concurrency(config.outbox.delivery_concurrency)
+            .with_concurrency(
+                bot.delivery_concurrency
+                    .unwrap_or(config.outbox.delivery_concurrency),
+            )
             .with_metrics_registry(Arc::clone(&metrics)),
         );
         breakers.insert(bot.id.clone(), dispatcher.breaker_handle());

@@ -88,6 +88,8 @@ pub async fn webhook_handler(
     // `pending_total` check below is only a cheap pre-filter to keep the
     // common shed path from spending a token. An insert that loses the cap
     // race after `admit` cannot give the token back.
+    let max_pending = bot.max_pending.unwrap_or(state.max_pending);
+
     match state
         .store
         .ingress_precheck(&bot_id, envelope.update_id)
@@ -105,7 +107,7 @@ pub async fn webhook_handler(
             );
             return (StatusCode::OK, "ok").into_response();
         }
-        Ok(precheck) if (precheck.pending_total as u64) >= state.max_pending => {
+        Ok(precheck) if (precheck.pending_total as u64) >= max_pending => {
             if let Some(attrs) = state.bot_attrs(&bot_id) {
                 crate::otel::metrics().updates_shed.add(1, attrs);
             }
@@ -113,7 +115,7 @@ pub async fn webhook_handler(
             tracing::warn!(
                 bot_id = %bot_id,
                 pending = precheck.pending_total,
-                max_pending = state.max_pending,
+                max_pending,
                 "outbox full"
             );
             return (StatusCode::SERVICE_UNAVAILABLE, "outbox full").into_response();
@@ -160,7 +162,7 @@ pub async fn webhook_handler(
             envelope.update_id,
             envelope.chat_key,
             body_str,
-            state.max_pending,
+            max_pending,
         )
         .await
     {
@@ -198,7 +200,7 @@ pub async fn webhook_handler(
             tracing::warn!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,
-                max_pending = state.max_pending,
+                max_pending,
                 "outbox full"
             );
             return (StatusCode::SERVICE_UNAVAILABLE, "outbox full").into_response();

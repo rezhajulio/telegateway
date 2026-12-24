@@ -11,7 +11,7 @@ pub mod dispatch;
 mod store;
 
 pub use breaker::{BreakerHandle, BreakerState, CircuitBreaker, Decision};
-pub use dispatch::{DeliveryError, Dispatcher, deliver_payload};
+pub use dispatch::{DeliveryError, Dispatcher, deliver_payload, sign_downstream_payload};
 pub use store::{
     IngressPrecheck, InsertOutcome, OUTBOX_STATUSES, OutboxCounts, OutboxEntry, OutboxGaugeCounts,
     OutboxRow, Store,

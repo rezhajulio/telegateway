@@ -43,6 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   even without `[otel]`).
 - `Dispatcher::with_metrics_registry` builder method to attach a
   `MetricsRegistry` without breaking `Dispatcher::new` callers.
+- Per-bot delivery and policy tuning fields on `[[bots]]`:
+  `delivery_timeout_secs` (`1..=300`, default `25`),
+  `delivery_concurrency` (`1..=64`, overrides `outbox.delivery_concurrency`),
+  `max_pending` (`>= 1`, overrides `outbox.max_pending`),
+  `rate_limit_burst` (`>= 1`, caps per-chat burst below `rate_limit_per_minute`),
+  and `global_rate_limit_per_minute` (`>= 1`, aggregate per-bot limit checked
+  after per-chat admission so one spamming chat cannot burn global quota).
+- Optional per-bot downstream HMAC-SHA256 signing (`bots[].downstream_secret`,
+  `1..=256` printable non-whitespace ASCII characters, redacted in `Debug`):
+  attaches `X-Telegateway-Signature: sha256=<hex>` over
+  `"{update_id}.{raw_body}"` on every outbound delivery and `/outbox/replay`,
+  plus `outbox::sign_downstream_payload` and `config::DEFAULT_DELIVERY_TIMEOUT_SECS`.
 
 ### Changed
 
@@ -60,6 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `otel::Metrics` added public fields `updates_rate_limited`,
   `updates_duplicate`, `updates_shed`, `updates_rejected`, and `outbox_dead`;
   library callers constructing `otel::Metrics` literally must supply them.
+- **Breaking:** `BotConfig` added public optional fields (`rate_limit_burst`,
+  `global_rate_limit_per_minute`, `delivery_timeout_secs`,
+  `delivery_concurrency`, `max_pending`, `downstream_secret`); library callers
+  constructing `BotConfig` literally must supply them (existing TOML configs
+  continue to work unchanged via `#[serde(default)]`).
+- `app::build_router` now checks `outbox.in_flight_max_age_secs` against the
+  maximum effective delivery timeout across all configured bots when emitting
+  the startup warning.
 
 ## [0.3.0] - 2026-12-24
 

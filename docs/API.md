@@ -33,18 +33,32 @@ hourly.
 
 Accepted updates are delivered to the downstream bot asynchronously with
 retries. The `200` means "durable", not "delivered". Forwarded requests
-carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery is
-at-least-once and preserves per-chat order (with configurable
-`outbox.delivery_concurrency` across different chats); downstream bots must
-deduplicate on `update_id`. The dedupe window equals delivered-row retention:
-rows are pruned after `outbox.delivered_retention_days` (default 7), so
-redeliveries of older updates are re-processed — at-least-once semantics.
-Outbound requests do not follow redirects, enforce a 5s connect timeout and a
-25s delivery timeout (inbound HTTP requests time out with `504` after 30s;
-replay returns `502` on downstream failure or timeout).
-Downstream 4xx responses (except 408/425/429) dead-letter immediately and do not
-trip the circuit breaker. `Retry-After` headers on 429/503 are honored. Delivery
-errors never leak downstream or Telegram URLs.
+carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. When
+`bots[].downstream_secret` is configured for a bot, every outbound delivery
+(including `/outbox/replay`) also carries:
+
+```text
+X-Telegateway-Signature: sha256=<64 lowercase hex chars>
+```
+
+computed as `sha256=HMAC_SHA256(secret, "{update_id}.{raw_body}")`, where
+`{update_id}` is the decimal `X-Telegateway-Update-Id` value and `{raw_body}`
+is the exact UTF-8 JSON body sent downstream. When `downstream_secret` is
+unset, the header is omitted.
+
+Delivery is at-least-once and preserves per-chat order (with configurable
+`outbox.delivery_concurrency` across different chats, overridable per bot via
+`bots[].delivery_concurrency`); downstream bots must deduplicate on
+`update_id`. The dedupe window equals delivered-row retention: rows are pruned
+after `outbox.delivered_retention_days` (default 7), so redeliveries of older
+updates are re-processed — at-least-once semantics. Outbound requests do not
+follow redirects, enforce a 5s connect timeout and a 25s default delivery
+timeout (overridable per bot via `bots[].delivery_timeout_secs`, 1–300s;
+inbound HTTP requests time out with `504` after 30s; replay returns `502` on
+downstream failure or timeout). Downstream 4xx responses (except 408/425/429)
+dead-letter immediately and do not trip the circuit breaker. `Retry-After`
+headers on 429/503 are honored. Delivery errors never leak downstream or
+Telegram URLs.
 
 ## Probes
 

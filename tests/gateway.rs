@@ -2081,3 +2081,66 @@ webhook_secret = "{SECRET}"
         "DB-backed outbox_dead gauge must be omitted on DB error:\n{body}"
     );
 }
+
+#[tokio::test]
+async fn per_bot_max_pending_overrides_global_cap() {
+    let (downstream, _rx) = stub_downstream().await;
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+max_pending = 100
+
+[[bots]]
+id = "capped"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+max_pending = 1
+
+[[bots]]
+id = "default_cap"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let config = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(config).await.unwrap();
+
+    // `capped` accepts its first update, then sheds the second with 503 even
+    // though global `outbox.max_pending` is 100.
+    let r1 = built
+        .router
+        .clone()
+        .oneshot(authed("/webhooks/capped", update(1, 7)))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    let r2 = built
+        .router
+        .clone()
+        .oneshot(authed("/webhooks/capped", update(2, 8)))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // `default_cap` inherits global `outbox.max_pending = 100` and accepts both.
+    let d1 = built
+        .router
+        .clone()
+        .oneshot(authed("/webhooks/default_cap", update(1, 7)))
+        .await
+        .unwrap();
+    assert_eq!(d1.status(), StatusCode::OK);
+
+    let d2 = built
+        .router
+        .oneshot(authed("/webhooks/default_cap", update(2, 8)))
+        .await
+        .unwrap();
+    assert_eq!(d2.status(), StatusCode::OK);
+}
