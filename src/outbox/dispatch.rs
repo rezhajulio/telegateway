@@ -5,15 +5,18 @@
 //! stops delivery attempts entirely while the downstream is known down.
 //! A separate janitor prunes old delivered and dead rows, and a sweeper
 //! requeues stale in-flight rows so one stuck claim cannot block its chat.
+use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Notify;
 
-use crate::{config::BotConfig, metrics::MetricsRegistry};
+use crate::{
+    config::BotConfig, ingress::IngressPolicy, metrics::MetricsRegistry, state::RuntimeSnapshot,
+};
 
 use super::{
     BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis, now_secs,
@@ -195,7 +198,9 @@ pub struct Dispatcher {
 struct DispatcherInner {
     store: Store,
     http: reqwest::Client,
-    bot: BotConfig,
+    bot_id: String,
+    initial_bot: Arc<BotConfig>,
+    runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>,
     bot_attrs: [opentelemetry::KeyValue; 1],
     metrics: OnceLock<Arc<MetricsRegistry>>,
     last_breaker_state: AtomicU8,
@@ -203,11 +208,12 @@ struct DispatcherInner {
     poll_interval: Duration,
     notify: Arc<Notify>,
     breaker: Arc<Mutex<CircuitBreaker>>,
+    breaker_reset: Arc<Notify>,
 }
 
 impl Dispatcher {
-    /// Build a dispatcher. `notify` wakes the delivery loop when new
-    /// updates are accepted.
+    /// Build a dispatcher with a static [`BotConfig`]. `notify` wakes the
+    /// delivery loop when new updates are accepted.
     pub fn new(
         store: Store,
         http: reqwest::Client,
@@ -217,8 +223,50 @@ impl Dispatcher {
         notify: Arc<Notify>,
         breaker: CircuitBreaker,
     ) -> Self {
-        let bot_attrs = crate::otel::bot_attrs(&bot.id);
-        let initial_state = decision_gauge_state(&breaker.decide(Instant::now()));
+        let bot = Arc::new(bot);
+        let mut bots = HashMap::with_capacity(1);
+        bots.insert(bot.id.clone(), Arc::clone(&bot));
+        let runtime = Arc::new(RwLock::new(Arc::new(RuntimeSnapshot {
+            bots,
+            ingress: IngressPolicy::default(),
+        })));
+        Self::new_with_shared_runtime(
+            store,
+            http,
+            bot,
+            runtime,
+            max_attempts,
+            poll_interval,
+            notify,
+            Arc::new(Mutex::new(breaker)),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// Build a dispatcher backed by the shared reloadable [`RuntimeSnapshot`]
+    /// and shared [`CircuitBreaker`] handle so `SIGHUP` updates to
+    /// reloadable per-bot settings (`downstream_url`, `downstream_secret`,
+    /// `delivery_timeout_secs`) take effect immediately (including resetting an
+    /// open circuit breaker and waking out of cooldown) without restarting the
+    /// dispatcher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_shared_runtime(
+        store: Store,
+        http: reqwest::Client,
+        bot: Arc<BotConfig>,
+        runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>,
+        max_attempts: u32,
+        poll_interval: Duration,
+        notify: Arc<Notify>,
+        breaker: Arc<Mutex<CircuitBreaker>>,
+        breaker_reset: Arc<Notify>,
+    ) -> Self {
+        let bot_id = bot.id.clone();
+        let bot_attrs = crate::otel::bot_attrs(&bot_id);
+        let initial_state = {
+            let guard = breaker.lock().unwrap_or_else(|e| e.into_inner());
+            decision_gauge_state(&guard.decide(Instant::now()))
+        };
         crate::otel::metrics()
             .breaker_state
             .record(i64::from(initial_state), &bot_attrs);
@@ -226,14 +274,17 @@ impl Dispatcher {
             inner: Arc::new(DispatcherInner {
                 store,
                 http,
-                bot,
+                bot_id,
+                initial_bot: bot,
+                runtime,
                 bot_attrs,
                 metrics: OnceLock::new(),
                 last_breaker_state: AtomicU8::new(initial_state),
                 max_attempts,
                 poll_interval: poll_interval.max(Duration::from_millis(1)),
                 notify,
-                breaker: Arc::new(Mutex::new(breaker)),
+                breaker,
+                breaker_reset,
             }),
             concurrency: 1,
         }
@@ -241,7 +292,7 @@ impl Dispatcher {
 
     /// The bot id this dispatcher serves.
     pub fn bot_id(&self) -> &str {
-        &self.inner.bot.id
+        &self.inner.bot_id
     }
 
     /// Return a shared, read-only handle to this dispatcher's circuit breaker.
@@ -314,12 +365,12 @@ impl Dispatcher {
             let rows = match self
                 .inner
                 .store
-                .claim_due(&self.inner.bot.id, claim_limit)
+                .claim_due(&self.inner.bot_id, claim_limit)
                 .await
             {
                 Ok(rows) => rows,
                 Err(e) => {
-                    tracing::error!(bot_id = %self.inner.bot.id, error = %e, "outbox claim failed");
+                    tracing::error!(bot_id = %self.inner.bot_id, error = %e, "outbox claim failed");
                     return done;
                 }
             };
@@ -362,7 +413,7 @@ impl Dispatcher {
                             && let Err(e) = self.inner.store.requeue(&ids).await
                         {
                             tracing::error!(
-                                bot_id = %self.inner.bot.id,
+                                bot_id = %self.inner.bot_id,
                                 error = %e,
                                 "failed to requeue rows after breaker opened or shutdown"
                             );
@@ -389,7 +440,7 @@ impl Dispatcher {
                         && let Err(e) = self.inner.store.requeue(&ids).await
                     {
                         tracing::error!(
-                            bot_id = %self.inner.bot.id,
+                            bot_id = %self.inner.bot_id,
                             error = %e,
                             "failed to requeue rows after breaker opened or shutdown"
                         );
@@ -413,7 +464,7 @@ impl Dispatcher {
                 match res {
                     Ok(n) => done += n,
                     Err(e) => {
-                        tracing::error!(bot_id = %self.inner.bot.id, error = %e, "group task joined with error")
+                        tracing::error!(bot_id = %self.inner.bot_id, error = %e, "group task joined with error")
                     }
                 }
             }
@@ -424,7 +475,7 @@ impl Dispatcher {
     /// Run one half-open circuit-breaker probe delivery, waking the oldest
     /// pending row if none are currently due. Returns `true` when a probe
     /// attempt was executed.
-    #[tracing::instrument(name = "outbox.probe", skip(self), fields(bot_id = %self.inner.bot.id))]
+    #[tracing::instrument(name = "outbox.probe", skip(self), fields(bot_id = %self.inner.bot_id))]
     pub async fn probe(&self) -> bool {
         self.inner.probe().await
     }
@@ -454,11 +505,13 @@ impl Dispatcher {
                 }
                 Decision::Deny { retry_after } => {
                     // Incoming webhooks cannot close an open breaker; sleep
-                    // until the cooldown elapses or shutdown is requested.
+                    // until the cooldown elapses, a config reload resets the
+                    // breaker, or shutdown is requested.
                     tokio::select! {
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() { break; }
                         }
+                        () = self.inner.breaker_reset.notified() => {},
                         () = tokio::time::sleep(retry_after) => {},
                     }
                 }
@@ -479,6 +532,15 @@ impl Dispatcher {
 }
 
 impl DispatcherInner {
+    fn current_bot(&self) -> Arc<BotConfig> {
+        let snapshot = Arc::clone(&self.runtime.read().unwrap_or_else(|e| e.into_inner()));
+        snapshot
+            .bots
+            .get(&self.bot_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.initial_bot))
+    }
+
     fn lock_breaker(&self) -> std::sync::MutexGuard<'_, CircuitBreaker> {
         self.breaker.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -489,7 +551,7 @@ impl DispatcherInner {
 
     fn sync_breaker_state(&self, state: u8) -> Option<u8> {
         if let Some(registry) = self.metrics.get() {
-            registry.set_breaker_state(&self.bot.id, state);
+            registry.set_breaker_state(&self.bot_id, state);
         }
         (self.last_breaker_state.swap(state, Ordering::Relaxed) != state).then_some(state)
     }
@@ -559,7 +621,7 @@ impl DispatcherInner {
                     .collect();
                 if let Err(e) = self.store.requeue(&ids).await {
                     tracing::error!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         error = %e,
                         "failed to requeue rows after breaker opened or shutdown"
                     );
@@ -575,7 +637,7 @@ impl DispatcherInner {
                     && let Err(e) = self.store.requeue(&ids).await
                 {
                     tracing::error!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         error = %e,
                         "failed to requeue remaining rows after failure"
                     );
@@ -604,7 +666,7 @@ impl DispatcherInner {
             }
         }
         tracing::error!(
-            bot_id = %self.bot.id,
+            bot_id = %self.bot_id,
             update_id,
             error = %last_err,
             "failed to mark update delivered after retries"
@@ -622,7 +684,7 @@ impl DispatcherInner {
         self.record_breaker_failure(Instant::now());
         metrics.updates_failed.add(1, &self.bot_attrs);
         if let Some(registry) = self.metrics.get() {
-            registry.inc_failed(&self.bot.id);
+            registry.inc_failed(&self.bot_id);
         }
         let min_delay = match error {
             DeliveryError::Status {
@@ -641,7 +703,7 @@ impl DispatcherInner {
             .await
         {
             Ok(Some(delay)) => tracing::warn!(
-                bot_id = %self.bot.id,
+                bot_id = %self.bot_id,
                 update_id = row.update_id,
                 attempt = row.attempts,
                 retry_in_secs = delay.as_secs(),
@@ -651,10 +713,10 @@ impl DispatcherInner {
             Ok(None) => {
                 metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
-                    registry.inc_dead_lettered(&self.bot.id);
+                    registry.inc_dead_lettered(&self.bot_id);
                 }
                 tracing::warn!(
-                    bot_id = %self.bot.id,
+                    bot_id = %self.bot_id,
                     update_id = row.update_id,
                     attempts = row.attempts,
                     error = %err_str,
@@ -662,7 +724,7 @@ impl DispatcherInner {
                 );
             }
             Err(e) => tracing::error!(
-                bot_id = %self.bot.id,
+                bot_id = %self.bot_id,
                 update_id = row.update_id,
                 error = %e,
                 "failed to record {context} failure"
@@ -673,24 +735,25 @@ impl DispatcherInner {
     #[tracing::instrument(
         name = "outbox.deliver",
         skip(self, row),
-        fields(bot_id = %self.bot.id, update_id = row.update_id)
+        fields(bot_id = %self.bot_id, update_id = row.update_id)
     )]
     async fn deliver_row(&self, row: &OutboxRow) -> DeliveryOutcome {
         let started = Instant::now();
         let metrics = crate::otel::metrics();
-        match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
+        let bot = self.current_bot();
+        match deliver_payload(&self.http, &bot, row.update_id, &row.payload).await {
             Ok(_) => {
                 self.record_breaker_success();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
-                    registry.inc_delivered(&self.bot.id);
+                    registry.inc_delivered(&self.bot_id);
                 }
                 metrics
                     .delivery_latency_ms
                     .record(started.elapsed().as_millis() as f64, &self.bot_attrs);
                 self.mark_delivered_with_retry(row.id, row.update_id).await;
                 tracing::info!(
-                    bot_id = %self.bot.id,
+                    bot_id = %self.bot_id,
                     update_id = row.update_id,
                     latency_ms = started.elapsed().as_millis(),
                     "update delivered"
@@ -703,19 +766,19 @@ impl DispatcherInner {
                     metrics.updates_failed.add(1, &self.bot_attrs);
                     metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                     if let Some(registry) = self.metrics.get() {
-                        registry.inc_failed(&self.bot.id);
-                        registry.inc_dead_lettered(&self.bot.id);
+                        registry.inc_failed(&self.bot_id);
+                        registry.inc_dead_lettered(&self.bot_id);
                     }
                     if let Err(e) = self.store.mark_dead(row.id, &err_str).await {
                         tracing::error!(
-                            bot_id = %self.bot.id,
+                            bot_id = %self.bot_id,
                             update_id = row.update_id,
                             error = %e,
                             "failed to mark permanent failure dead"
                         );
                     }
                     tracing::warn!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         update_id = row.update_id,
                         error = %err_str,
                         "permanent delivery failure, dead-lettered"
@@ -731,10 +794,10 @@ impl DispatcherInner {
 
     async fn probe(&self) -> bool {
         self.refresh_breaker_gauge();
-        let mut rows = match self.store.claim_due(&self.bot.id, 1).await {
+        let mut rows = match self.store.claim_due(&self.bot_id, 1).await {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::error!(bot_id = %self.bot.id, error = %e, "outbox claim failed");
+                tracing::error!(bot_id = %self.bot_id, error = %e, "outbox claim failed");
                 return false;
             }
         };
@@ -742,22 +805,22 @@ impl DispatcherInner {
             // Every pending row may be waiting out a backoff of up to an hour,
             // far past the breaker cooldown. Wake the oldest one so recovery is
             // tested at cooldown cadence instead of waiting on a row timer.
-            match self.store.wake_oldest_pending(&self.bot.id).await {
+            match self.store.wake_oldest_pending(&self.bot_id).await {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
                     tracing::error!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         error = %e,
                         "failed to wake a pending row for the probe"
                     );
                     return false;
                 }
             }
-            rows = match self.store.claim_due(&self.bot.id, 1).await {
+            rows = match self.store.claim_due(&self.bot_id, 1).await {
                 Ok(rows) => rows,
                 Err(e) => {
-                    tracing::error!(bot_id = %self.bot.id, error = %e, "outbox claim failed");
+                    tracing::error!(bot_id = %self.bot_id, error = %e, "outbox claim failed");
                     return false;
                 }
             };
@@ -766,33 +829,34 @@ impl DispatcherInner {
             return false;
         };
         tracing::info!(
-            bot_id = %self.bot.id,
+            bot_id = %self.bot_id,
             update_id = row.update_id,
             "circuit breaker probe"
         );
         let started = Instant::now();
         let metrics = crate::otel::metrics();
-        match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
+        let bot = self.current_bot();
+        match deliver_payload(&self.http, &bot, row.update_id, &row.payload).await {
             Ok(_) => {
                 self.record_breaker_success();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
-                    registry.inc_delivered(&self.bot.id);
+                    registry.inc_delivered(&self.bot_id);
                 }
                 metrics
                     .delivery_latency_ms
                     .record(started.elapsed().as_millis() as f64, &self.bot_attrs);
                 self.mark_delivered_with_retry(row.id, row.update_id).await;
                 tracing::info!(
-                    bot_id = %self.bot.id,
+                    bot_id = %self.bot_id,
                     update_id = row.update_id,
                     latency_ms = started.elapsed().as_millis(),
                     probe = true,
                     "update delivered"
                 );
-                if let Err(e) = self.store.wake_pending(&self.bot.id).await {
+                if let Err(e) = self.store.wake_pending(&self.bot_id).await {
                     tracing::error!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         error = %e,
                         "failed to wake pending rows after recovery"
                     );
@@ -814,7 +878,7 @@ impl DispatcherInner {
                     self.record_breaker_success();
                     if let Err(e) = self.store.requeue(&[row.id]).await {
                         tracing::error!(
-                            bot_id = %self.bot.id,
+                            bot_id = %self.bot_id,
                             update_id = row.update_id,
                             error = %e,
                             "failed to requeue the probe row after a permanent error"
@@ -822,18 +886,18 @@ impl DispatcherInner {
                     }
                     if let Err(e) = self
                         .store
-                        .wake_oldest_pending_excluding(&self.bot.id, row.id)
+                        .wake_oldest_pending_excluding(&self.bot_id, row.id)
                         .await
                     {
                         tracing::error!(
-                            bot_id = %self.bot.id,
+                            bot_id = %self.bot_id,
                             error = %e,
                             "failed to wake next pending row after permanent-error probe"
                         );
                     }
                     self.notify.notify_one();
                     tracing::warn!(
-                        bot_id = %self.bot.id,
+                        bot_id = %self.bot_id,
                         update_id = row.update_id,
                         error = %err_str,
                         "probe rejected with a permanent error, breaker closed, row requeued"

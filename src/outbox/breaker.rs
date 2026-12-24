@@ -35,7 +35,7 @@ pub enum BreakerState {
     HalfOpen,
 }
 
-/// Shared, read-only handle to a bot's live [`CircuitBreaker`] state.
+/// Shared handle to a bot's live [`CircuitBreaker`].
 #[derive(Clone)]
 pub struct BreakerHandle {
     inner: Arc<Mutex<CircuitBreaker>>,
@@ -50,7 +50,7 @@ impl std::fmt::Debug for BreakerHandle {
 }
 
 impl BreakerHandle {
-    /// Wrap a shared circuit-breaker mutex into a read-only handle.
+    /// Wrap a shared circuit-breaker mutex into a handle.
     pub fn new(inner: Arc<Mutex<CircuitBreaker>>) -> Self {
         Self { inner }
     }
@@ -59,6 +59,13 @@ impl BreakerHandle {
     pub fn state(&self) -> BreakerState {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.state(Instant::now())
+    }
+
+    /// Force the underlying circuit breaker back to `Closed` with zero
+    /// consecutive failures (used on `SIGHUP` when `downstream_url` changes).
+    pub fn reset(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reset();
     }
 }
 
@@ -145,6 +152,17 @@ impl CircuitBreaker {
         if matches!(self.state, State::Open { .. }) {
             tracing::info!(bot_id = %self.bot_id, "circuit breaker closed");
         }
+        self.state = State::Closed {
+            consecutive_failures: 0,
+        };
+    }
+
+    /// Force the breaker back to `Closed` with zero consecutive failures.
+    ///
+    /// Used when a bot's `downstream_url` changes during live configuration
+    /// reload so failover to a new healthy downstream takes effect immediately
+    /// without waiting out an open cooldown.
+    pub fn reset(&mut self) {
         self.state = State::Closed {
             consecutive_failures: 0,
         };
@@ -371,7 +389,28 @@ mod tests {
         }
         assert_eq!(handle.state(), BreakerState::Open);
 
+        handle.reset();
+        assert_eq!(handle.state(), BreakerState::Closed);
+
         shared.lock().unwrap().on_success();
         assert_eq!(handle.state(), BreakerState::Closed);
+    }
+
+    #[test]
+    fn reset_closes_open_breaker_and_clears_failure_count() {
+        let mut b = breaker();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            b.on_failure(t0);
+        }
+        assert!(matches!(b.decide(t0), Decision::Deny { .. }));
+        b.reset();
+        assert_eq!(b.decide(t0), Decision::Allow);
+        assert_eq!(b.gauge_value(t0), 0);
+
+        // Two failures after reset should not trip a threshold-3 breaker.
+        b.on_failure(t0);
+        b.on_failure(t0);
+        assert_eq!(b.decide(t0), Decision::Allow);
     }
 }

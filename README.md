@@ -72,6 +72,7 @@ machine. Bots without a token are skipped.
 | `200`  | Update accepted into the outbox, duplicate, or rejected by admission policy. |
 | `400`  | Malformed update (missing `update_id`).                        |
 | `401`  | Wrong or missing webhook secret (verified before body parse).   |
+| `403`  | Source IP rejected by the optional `[ingress]` CIDR allowlist (checked before body parse and secret verification). |
 | `404`  | Unknown bot id.                                                |
 | `503`  | Outbox unavailable, bot queue cap (`max_pending`) reached, or excess concurrent requests shed (Telegram will retry). |
 
@@ -161,20 +162,60 @@ rate_limit_per_minute = 30
 | `admin.metrics`              | Expose Prometheus `GET /metrics` on the admin router (default `false`). |
 | `otel.endpoint`              | OTLP/HTTP collector base URL for traces and metrics. Export off when unset. |
 | `otel.service_name`          | `service.name` resource attribute (default `telegateway`).  |
+| `ingress.telegram_ip_allowlist` | Restrict `POST /webhooks/:bot_id` to Telegram's official webhook subnets (`149.154.160.0/20`, `91.108.4.0/22`, default `false`). When both this is `false` and `allow_cidrs` is empty, all source IPs are allowed. Hot-reloadable via `SIGHUP`. |
+| `ingress.allow_cidrs`        | Additional IPv4/IPv6 CIDR blocks allowed to call `POST /webhooks/:bot_id` (default `[]`). Non-zero host bits are masked to the canonical network prefix; IPv4 CIDRs match both IPv4 and dual-stack IPv4-mapped IPv6 (`::ffff:a.b.c.d`), while IPv6 CIDRs match native IPv6. Hot-reloadable via `SIGHUP`. |
+| `ingress.trust_proxy_headers` | Honor `ingress.proxy_header` when the TCP peer belongs to `ingress.trusted_proxy_cidrs` (default `false`). Requires non-empty `trusted_proxy_cidrs`; requests from untrusted peers always ignore proxy headers. Hot-reloadable via `SIGHUP`. |
+| `ingress.trusted_proxy_cidrs` | IPv4/IPv6 CIDR blocks of reverse proxies whose forwarding headers are trusted when `trust_proxy_headers` is `true` (default `[]`; must be non-empty when `trust_proxy_headers = true`). Avoid `/0` wildcards (`0.0.0.0/0`, `::/0`), which trust all peers and allow any direct caller to spoof forwarding headers (logs a `WARN`). Hot-reloadable via `SIGHUP`. |
+| `ingress.proxy_header`       | Forwarding header inspected when `trust_proxy_headers` is `true`: `"x-forwarded-for"` (default, rightmost comma-separated entry) or `"x-real-ip"`. Only the configured header is inspected (no cross-header fallback), and present-but-blank or malformed values fail closed (`403`). Single-hop reverse proxies can use either `"x-forwarded-for"` or `"x-real-ip"`. In a multi-hop chain (e.g. CDN → proxy → gateway), configure the trusted edge proxy to forward the original client IP via a single overwritable header (`proxy_header = "x-real-ip"`); placing CDN IP ranges in `allow_cidrs` instead delegates Telegram source-IP verification to the CDN rather than enforcing Telegram CIDRs at `telegateway`. Hot-reloadable via `SIGHUP`. |
 | `bots[].id`                  | Public id used in the webhook route. Must be unique.         |
-| `bots[].bot_token`            | Optional Telegram bot token used for `auto_register`.       |
-| `bots[].downstream_url`      | Internal bot endpoint receiving the forwarded update.       |
-| `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. |
-| `bots[].rate_limit_per_minute` | Per-chat token-bucket quota (default `30`).                |
-| `bots[].rate_limit_burst`    | Optional per-chat burst cap (`1`–`rate_limit_per_minute`). Defaults to `rate_limit_per_minute`. |
-| `bots[].global_rate_limit_per_minute` | Optional aggregate rate limit across all chats for this bot (min `1`). Checked after the per-chat bucket (a global rejection still consumes a per-chat token so one spamming chat cannot exhaust the bot's global bucket). |
-| `bots[].delivery_timeout_secs` | Optional per-bot downstream HTTP delivery timeout in seconds (`1`–`300`, default `25`). Async outbox delivery honors the full timeout; `POST /outbox/replay` runs synchronously under the 30s inbound request `TimeoutLayer`, so values `> 25` may return `504` on slow replays. |
-| `bots[].delivery_concurrency` | Optional per-bot override for `outbox.delivery_concurrency` (`1`–`64`). |
-| `bots[].max_pending`         | Optional per-bot override for `outbox.max_pending` (min `1`). |
-| `bots[].downstream_secret`   | Optional unique per-bot shared secret (`32`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`) on every outbound attempt. |
-| `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook`. When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. Validated for `[a-z0-9_]` syntax; unrecognized names log a `WARN` on startup and are still forwarded for Bot API forward-compatibility (check logs for typos). |
+| `bots[].bot_token`            | Optional Telegram bot token used for `auto_register` on startup (restart required to take effect). |
+| `bots[].downstream_url`      | Internal bot endpoint receiving the forwarded update. Hot-reloadable via `SIGHUP` (also resets the bot's circuit breaker immediately for failover). |
+| `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. Hot-reloadable via `SIGHUP` (switches immediately with no dual-secret grace window). |
+| `bots[].rate_limit_per_minute` | Per-chat token-bucket quota (default `30`). Hot-reloadable via `SIGHUP`. |
+| `bots[].rate_limit_burst`    | Optional per-chat burst cap (`1`–`rate_limit_per_minute`). Defaults to `rate_limit_per_minute`. Hot-reloadable via `SIGHUP`. |
+| `bots[].global_rate_limit_per_minute` | Optional aggregate rate limit across all chats for this bot (min `1`). Checked after the per-chat bucket (a global rejection still consumes a per-chat token so one spamming chat cannot exhaust the bot's global bucket). Hot-reloadable via `SIGHUP`. |
+| `bots[].delivery_timeout_secs` | Optional per-bot downstream HTTP delivery timeout in seconds (`1`–`300`, default `25`). Async outbox delivery honors the full timeout; `POST /outbox/replay` runs synchronously under the 30s inbound request `TimeoutLayer`, so values `> 25` may return `504` on slow replays. Hot-reloadable via `SIGHUP`. |
+| `bots[].delivery_concurrency` | Optional per-bot override for `outbox.delivery_concurrency` (`1`–`64`). Restart required to take effect. |
+| `bots[].max_pending`         | Optional per-bot override for `outbox.max_pending` (min `1`). Hot-reloadable via `SIGHUP`. |
+| `bots[].downstream_secret`   | Optional unique per-bot shared secret (`32`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`) on every outbound attempt. Hot-reloadable via `SIGHUP`. |
+| `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook` on startup (restart or manual `setWebhook` required to take effect). When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. Validated for `[a-z0-9_]` syntax; unrecognized names log a `WARN` on startup and are still forwarded for Bot API forward-compatibility (check logs for typos). |
 
 Set `RUST_LOG` to control log verbosity, e.g. `RUST_LOG=telegateway=debug`.
+
+### Live reload (`SIGHUP`)
+
+On Unix, sending `SIGHUP` reloads `--config` in place without dropping active
+connections or interrupting in-flight outbox deliveries:
+
+- **Reloaded live:** per-bot `webhook_secret`, `downstream_url` (which also
+  resets that bot's circuit breaker immediately and syncs OTel/Prometheus
+  breaker gauges so failover to a healthy downstream does not wait for
+  cooldown), `downstream_secret`, `delivery_timeout_secs`, `max_pending`,
+  `rate_limit_per_minute`, `rate_limit_burst`, `global_rate_limit_per_minute`
+  (unchanged bots preserve their active token buckets), `[ingress]` allowlist
+  and proxy settings (swapped together with bot configs as a single
+  `RuntimeSnapshot`, with rate-limiter and circuit-breaker updates applied
+  immediately after), and all configured TLS certificate/key files (`[tls]` and
+  any custom `[admin.tls]`).
+- **Secret rotation caveat:** rotating `webhook_secret` via `SIGHUP` switches
+  verification immediately with **no dual-secret grace window** — Telegram will
+  receive `401` until `setWebhook` is re-run with the new secret.
+- **Fail-closed:** if the updated config file cannot be read, parsed, or
+  validated, `telegateway` logs an error (with TOML source lines stripped and
+  type/value mismatch literals redacted in both `Display` and `Debug` so inline
+  secrets are never logged) and keeps the previous active configuration
+  untouched. Validation includes `[tls]` and `[admin.tls]` certificate/key file
+  existence checks, so use atomic file replacement (rename) when rotating TLS
+  certs alongside `SIGHUP` to avoid a momentarily missing file rejecting the
+  reload.
+- **Restart required:** changes to startup-only settings (`listen`, `outbox.*`,
+  `circuit_breaker.*`, `admin.*` including `admin.tls` and `admin.metrics`,
+  `otel.*`, `tls.*`, `public_url`, `auto_register`, and per-bot `bot_token`,
+  `allowed_updates`, and `delivery_concurrency`) or adding/removing `[[bots]]`
+  IDs log a warning and require a full restart (or manual `setWebhook` for
+  `bot_token`/`allowed_updates`) while still applying reloadable updates to
+  matching existing bots. Removed bots remain live until restart; to revoke a
+  bot immediately without restarting, rotate its `webhook_secret`.
 
 ### OpenTelemetry & Prometheus
 
@@ -245,7 +286,8 @@ key_path = "/etc/telegateway/admin-privkey.pem"
 
 Certificate issuance and renewal stay your job (certbot, Caddy, your CA);
 send `SIGHUP` to reload all configured TLS certificates (both `[tls]` and any
-custom `[admin.tls]`) without dropping connections.
+custom `[admin.tls]`) along with hot-reloadable config without dropping connections.
+
 ## Install from source
 
 You need the [Rust toolchain](https://rustup.rs) (1.94+):

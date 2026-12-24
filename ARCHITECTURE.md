@@ -66,11 +66,12 @@ Trust boundaries:
 ## 4. Request lifecycle
 
 ```
-1. Authenticate   verify bot exists and X-Telegram-Bot-Api-Secret-Token in constant time before parsing body
-2. Adapt & Dedupe extract (update_id, kind, chat_key/user_key); check duplicate before consuming quota
-3. Admit          token bucket on chat (or sender user); rejections answer 200; memory pruned hourly
-4. Persist        verify outbox.max_pending cap (shed 503 if reached); write original raw bytes to outbox
-5. Observe        structured log: bot_id, update_id, kind, chat
+1. Allowlist      optional [ingress] source-IP CIDR check on webhook routes (403 before body/secret)
+2. Authenticate   verify bot exists and X-Telegram-Bot-Api-Secret-Token in constant time before parsing body
+3. Adapt & Dedupe extract (update_id, kind, chat_key/user_key); check duplicate before consuming quota
+4. Admit          token bucket on chat (or sender user); rejections answer 200; memory pruned hourly
+5. Persist        verify outbox.max_pending cap (shed 503 if reached); write original raw bytes to outbox
+6. Observe        structured log: bot_id, update_id, kind, chat
 ```
 
 Delivery to the downstream bot happens asynchronously (see section 6).
@@ -83,6 +84,7 @@ Response contract with Telegram:
 | Accepted into the outbox         | 200    | Normal path; delivery is async.            |
 | Duplicate update_id              | 200    | Already queued; Telegram redelivered.      |
 | Rejected by admission policy     | 200    | Telegram must not retry a policy decision. |
+| Source IP blocked by `[ingress]` | 403    | Rejected before reading body or secret; probes/admin unaffected. |
 | Malformed update / bad secret / unknown bot | 4xx | Client error; retrying won't help. Secret checked before parse. |
 | Outbox unavailable / queue full  | 503    | Retryable (`max_pending` reached or DB busy); Telegram will redeliver. |
 ## 5. Components
@@ -90,17 +92,18 @@ Response contract with Telegram:
 | Module            | Responsibility                                                        |
 | ----------------- | --------------------------------------------------------------------- |
 | `config`          | TOML loading and validation. Fails fast on bad config.                |
+| `ingress`         | Pure-`std` IPv4/IPv6 CIDR matcher, Telegram webhook subnets, and proxy-header IP extraction. |
 | `app`             | Router assembly, per-bot dispatchers, middleware stack.               |
-| `state`           | Shared `AppState` injected into every handler.                        |
+| `state`           | Shared `AppState` injected into every handler, plus atomic `SIGHUP` hot-reload. |
 | `routes::health`  | `/healthz` (liveness) and `/readyz` (readiness, checks the outbox).   |
-| `routes::webhook` | The ingress handler: authenticate → adapt → admit → persist → log.    |
+| `routes::webhook` | Ingress IP allowlist middleware and handler: allowlist → authenticate → adapt → admit → persist → log. |
 | `routes::admin`   | `/outbox` listing (with cursor pagination), `/outbox/replay`, `/outbox/requeue`, `/status`, and optional `/metrics`, bearer-token guarded. |
 | `metrics`         | Lock-free in-process atomic registry and Prometheus text exposition renderer. |
 | `outbox::store`   | SQLite persistence: insert, atomic claim, retry bookkeeping, prune.    |
-| `outbox::dispatch`| Per-bot delivery tasks with exponential-backoff retries; janitor and stale-claim sweeper. |
+| `outbox::dispatch`| Per-bot delivery tasks reading live bot configs, with exponential-backoff retries, janitor, and stale-claim sweeper. |
 | `outbox::breaker` | Per-bot circuit breaker: fast-fail while downstream is down.          |
 | `telegram`        | Adapter: raw Telegram JSON → routing envelope.                        |
-| `policy`          | Per-bot, per-chat token-bucket admission control.                     |
+| `policy`          | Per-bot, per-chat token-bucket admission control with live quota reload. |
 
 ## 6. Durability: the outbox
 
@@ -186,12 +189,75 @@ config rather than serving with a half-loaded one. Secrets come from the file
 (or the environment via the operator's secret management); they never appear
 in logs or error responses.
 
+On Unix, a unified `SIGHUP` handler runs unconditionally (whether or not
+`[tls]` is enabled) to hot-reload `--config` in place without dropping active
+connections or in-flight deliveries:
+
+- Per-bot `webhook_secret`, `downstream_url`, `downstream_secret`,
+  `delivery_timeout_secs`, `max_pending`, `rate_limit_per_minute`,
+  `rate_limit_burst`, `global_rate_limit_per_minute`, and `[ingress]` source-IP
+  allowlist settings are updated live with concurrent reloads serialized by a
+  reload mutex. `bots` and `ingress` are swapped together as a single
+  `Arc<RuntimeSnapshot>` inside `Arc<RwLock<Arc<RuntimeSnapshot>>>` shared
+  across handlers and `Dispatcher` tasks; an in-flight request that already
+  passed `require_allowed_ip` middleware before the swap may read the post-swap
+  `BotConfig` in the handler (which fails closed with `401` on secret mismatch).
+  Rate-limiter updates (replacing only limiters whose per-chat quota, burst, or
+  global limit changed) and circuit-breaker resets (syncing OTel/Prometheus
+  breaker gauges to `0` and waking any open cooldown sleep when a bot's
+  `downstream_url` changes so failover takes effect immediately) apply
+  immediately after the snapshot swap.
+- Rotating `webhook_secret` via `SIGHUP` switches expected verification
+  immediately with no dual-secret grace window — Telegram will receive `401`
+  until `setWebhook` is re-run with the new secret.
+- The same `SIGHUP` also reloads all configured TLS certificate and private key
+  files (`[tls]` and any custom `[admin.tls]`).
+- Invalid configs fail closed: an error is logged (with TOML source lines
+  stripped and serde type/value mismatch literals scrubbed from both `Display`
+  and `Debug` so inline secrets cannot leak) and the previous active
+  configuration remains untouched. Validation includes `[tls]` and `[admin.tls]`
+  file existence checks, so non-atomic cert replacement that momentarily
+  removes a cert file will reject the reload.
+- Changes to startup-only settings (`listen`, `outbox.*`, `circuit_breaker.*`,
+  `admin.*` including `admin.tls` and `admin.metrics`, `otel.*`, `tls.*`,
+  `public_url`, `auto_register`, and per-bot `bot_token`, `allowed_updates`,
+  and `delivery_concurrency`) or adding/removing bot IDs log a warning stating
+  that a full restart (or manual `setWebhook`) is required, while still
+  applying reloadable updates to all matching existing bots. Removed bots
+  remain live until restart (revocation requires restart or rotating
+  `webhook_secret`).
+
 With `auto_register = true` and `public_url` set, the gateway calls
 `setWebhook` for every bot that has a `bot_token` when it starts, in a
 background task after the listener binds, retrying failures with backoff.
 Bots without a token are skipped.
+
 ## 9. Security
 
+- Optional `[ingress]` source-IP CIDR allowlist filters `POST /webhooks/{bot_id}`
+  before body buffering, concurrency permits, or secret checks (returning 403),
+  while never blocking `/healthz`, `/readyz`, or admin routes. An empty
+  allowlist (`telegram_ip_allowlist = false` and `allow_cidrs = []`) allows all
+  source IPs. Non-zero CIDR host bits are masked to the canonical network
+  prefix; IPv4 CIDRs match IPv4 and dual-stack IPv4-mapped IPv6
+  (`::ffff:a.b.c.d`), IPv6 CIDRs match native IPv6, and Telegram's published
+  ranges (`149.154.160.0/20`, `91.108.4.0/22`) can be enabled via
+  `telegram_ip_allowlist = true`.
+- Behind a reverse proxy (`ingress.trust_proxy_headers = true`),
+  `ingress.trusted_proxy_cidrs` must be non-empty; forwarding headers are
+  honored **only** when the TCP peer matches `trusted_proxy_cidrs` (untrusted
+  direct callers are always evaluated against their TCP peer IP, and a `/0`
+  wildcard CIDR in `trusted_proxy_cidrs` logs a `WARN` because trusting all
+  peers allows any direct caller to spoof forwarded headers). Only the
+  configured `ingress.proxy_header` (`"x-forwarded-for"` rightmost entry, or
+  `"x-real-ip"`) is inspected with no cross-header fallback, and present-but-blank
+  or malformed header values fail closed (`403`). Single-hop proxies can use
+  either `"x-forwarded-for"` or `"x-real-ip"`. In a multi-hop chain (e.g.
+  CDN → proxy → gateway), either configure the trusted edge proxy to forward
+  the original client IP via a single overwritable header
+  (`proxy_header = "x-real-ip"` set by the trusted edge), or understand that
+  placing CDN ranges in `allow_cidrs` delegates Telegram-IP verification to the
+  CDN rather than enforcing Telegram CIDRs at `telegateway`.
 - Webhook secrets are compared in constant time.
 - Unknown bot ids return 404 without distinguishing "no such bot" from
   "wrong secret" beyond the status code — both are unauthenticated callers.
@@ -238,8 +304,8 @@ Bots without a token are skipped.
   provider flush; dispatchers finish any in-flight delivery before stopping.
   If a dispatcher task exits unexpectedly, the process terminates with non-zero
   status so the orchestrator can restart it. SIGHUP triggers live reloading of
-  all configured TLS certificate and private key files (`[tls]` and any custom
-  `[admin.tls]`).
+  reloadable bot configs, `[ingress]` allowlist settings, and all configured
+  TLS certificate and private key files (`[tls]` and any custom `[admin.tls]`).
 ## 11. Failure handling
 
 - The outbox is the durability boundary: once Telegram gets a 200, the

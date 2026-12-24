@@ -1416,14 +1416,10 @@ webhook_secret = "{SECRET}"
 #[tokio::test]
 async fn status_reports_unknown_breaker_when_handle_is_missing() {
     use std::{collections::HashMap, sync::Arc};
-    use telegateway::{
-        metrics::MetricsRegistry, outbox::Store, policy::AdmissionPolicy, routes::admin,
-        state::AppState,
-    };
+    use telegateway::routes::admin;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let db = tmp.path().join("outbox.db");
-    let store = Store::open(db.to_str().unwrap()).await.unwrap();
     let cfg = telegateway::config::load_from_str(&format!(
         r#"
 listen = "127.0.0.1:0"
@@ -1443,23 +1439,11 @@ webhook_secret = "{SECRET}"
     ))
     .unwrap();
 
-    let policy = AdmissionPolicy::new(&cfg.bots);
-    let bots: HashMap<String, _> = cfg.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
-    let state = AppState {
-        bots: Arc::new(bots),
-        policy,
-        http: reqwest::Client::new(),
-        store,
-        notifies: Arc::new(HashMap::new()),
-        // Deliberately omit breaker wiring to verify `/status` reports "unknown"
-        // instead of silently masking the missing handle as "closed".
-        breakers: Arc::new(HashMap::new()),
-        bot_attrs: Arc::new(HashMap::new()),
-        bot_rejection_attrs: Arc::new(HashMap::new()),
-        metrics: Arc::new(MetricsRegistry::new(std::iter::once("demo".to_owned()))),
-        admin_token: Some(ADMIN_SECRET.to_owned()),
-        max_pending: 10_000,
-    };
+    let built = app::build_router(cfg).await.unwrap();
+    let mut state = built.state;
+    // Deliberately omit breaker wiring to verify `/status` reports "unknown"
+    // instead of silently masking the missing handle as "closed".
+    state.breakers = Arc::new(HashMap::new());
 
     let router = axum::Router::new()
         .route("/status", axum::routing::get(admin::status))
