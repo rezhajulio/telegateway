@@ -60,8 +60,10 @@ machine. Bots without a token are skipped.
 | `POST` | `/webhooks/:bot_id` | Telegram webhook ingress for bot `:bot_id`. |
 | `GET`  | `/healthz`          | Liveness probe.                             |
 | `GET`  | `/readyz`           | Readiness probe (checks the outbox database). |
-| `GET`  | `/outbox`           | List outbox rows (admin token only; on admin listener if configured). |
-| `POST` | `/outbox/replay`    | Replay an update (admin token only; on admin listener if configured). |
+| `GET`  | `/outbox`           | List outbox rows with optional `before_id` cursor pagination (admin token only; on admin listener if configured). |
+| `POST` | `/outbox/replay`    | Replay an update synchronously (admin token only; on admin listener if configured). |
+| `POST` | `/outbox/requeue`   | Bulk-requeue dead-lettered updates for a bot (admin token only; on admin listener if configured). |
+| `GET`  | `/status`           | Per-bot circuit-breaker state and outbox counts summary (admin token only; on admin listener if configured). |
 ### Webhook response contract
 
 | Status | Meaning                                                        |

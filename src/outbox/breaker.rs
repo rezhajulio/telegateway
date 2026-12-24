@@ -5,6 +5,7 @@
 //! (fast-fail) instead of burning retry attempts against a dead endpoint.
 //! After a cooldown, one probe delivery goes out: success closes the
 //! breaker, failure reopens it with a doubled cooldown.
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What the dispatcher may do right now.
@@ -19,6 +20,46 @@ pub enum Decision {
     },
     /// The cooldown elapsed; one trial delivery is allowed.
     Probe,
+}
+
+/// Current state of a circuit breaker, suitable for operational status
+/// reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerState {
+    /// Breaker is closed; deliveries proceed normally.
+    Closed,
+    /// Breaker is open; deliveries are paused until the cooldown elapses.
+    Open,
+    /// Cooldown has elapsed; one probe delivery is allowed to test recovery.
+    HalfOpen,
+}
+
+/// Shared, read-only handle to a bot's live [`CircuitBreaker`] state.
+#[derive(Clone)]
+pub struct BreakerHandle {
+    inner: Arc<Mutex<CircuitBreaker>>,
+}
+
+impl std::fmt::Debug for BreakerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BreakerHandle")
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl BreakerHandle {
+    /// Wrap a shared circuit-breaker mutex into a read-only handle.
+    pub fn new(inner: Arc<Mutex<CircuitBreaker>>) -> Self {
+        Self { inner }
+    }
+
+    /// Inspect the live circuit-breaker state as of right now.
+    pub fn state(&self) -> BreakerState {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.state(Instant::now())
+    }
 }
 
 enum State {
@@ -80,13 +121,22 @@ impl CircuitBreaker {
         }
     }
 
+    /// Current breaker state at `now`.
+    pub fn state(&self, now: Instant) -> BreakerState {
+        match self.decide(now) {
+            Decision::Allow => BreakerState::Closed,
+            Decision::Deny { .. } => BreakerState::Open,
+            Decision::Probe => BreakerState::HalfOpen,
+        }
+    }
+
     /// Numeric state for the `telegateway.breaker.state` gauge:
     /// 0 closed, 1 open, 2 half-open (cooldown elapsed, probe due).
     pub fn gauge_value(&self, now: Instant) -> i64 {
-        match self.decide(now) {
-            Decision::Allow => 0,
-            Decision::Deny { .. } => 1,
-            Decision::Probe => 2,
+        match self.state(now) {
+            BreakerState::Closed => 0,
+            BreakerState::Open => 1,
+            BreakerState::HalfOpen => 2,
         }
     }
 
@@ -283,5 +333,45 @@ mod tests {
         // Cooldown must still be 100ms from t0 (probe due at t0 + 100ms),
         // NOT doubled to 200ms/400ms.
         assert_eq!(b.decide(t0 + Duration::from_millis(100)), Decision::Probe);
+    }
+
+    #[test]
+    fn breaker_state_and_handle_track_transitions() {
+        let shared = Arc::new(Mutex::new(CircuitBreaker::new(
+            "demo".to_owned(),
+            2,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        )));
+        let handle = BreakerHandle::new(Arc::clone(&shared));
+        assert_eq!(handle.state(), BreakerState::Closed);
+        assert_eq!(
+            serde_json::to_value(BreakerState::Closed).unwrap(),
+            serde_json::json!("closed")
+        );
+        assert_eq!(
+            serde_json::to_value(BreakerState::Open).unwrap(),
+            serde_json::json!("open")
+        );
+        assert_eq!(
+            serde_json::to_value(BreakerState::HalfOpen).unwrap(),
+            serde_json::json!("half_open")
+        );
+
+        let now = Instant::now();
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.on_failure(now);
+            guard.on_failure(now);
+            assert_eq!(guard.state(now), BreakerState::Open);
+            assert_eq!(
+                guard.state(now + Duration::from_secs(60)),
+                BreakerState::HalfOpen
+            );
+        }
+        assert_eq!(handle.state(), BreakerState::Open);
+
+        shared.lock().unwrap().on_success();
+        assert_eq!(handle.state(), BreakerState::Closed);
     }
 }

@@ -16,11 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with dedicated `cert_path` and `key_path` (also reloaded on `SIGHUP`).
 - `Config::admin_tls` and `AdminConfig::resolve_tls` helpers, plus
   `PartialEq`/`Eq` derives on `TlsConfig`.
+- Cursor pagination on `GET /outbox` via the optional `before_id` query parameter
+  (backed by `Store::list_before`), keeping `Store::list` backwards compatible.
+- `POST /outbox/requeue` (backed by `Store::requeue_dead`) to bulk-requeue
+  dead-lettered rows for a bot by `limit` (default `100`, `1..=500`) or by
+  explicit `update_ids` (`1..=500`), resetting `attempts`, `next_attempt_at`,
+  and `last_error`, and waking the bot's dispatcher.
+- `GET /status` (backed by `Store::status_counts`, `OutboxCounts`,
+  `BreakerState`, `BreakerHandle`, and `Dispatcher::breaker_handle` /
+  `Dispatcher::breaker_state`) returning a sorted per-bot operational snapshot
+  of live circuit-breaker state and per-status outbox row counts.
 
 ### Changed
 
 - **Breaking:** `AdminConfig` added a public `tls: Option<AdminTlsConfig>`
   field; library callers constructing `AdminConfig` literally must supply it.
+- **Breaking:** `AppState` added a public `breakers` field (plus
+  `AppState::breaker(&self, id)` helper); library callers constructing
+  `AppState` literally must supply it.
+- **Breaking:** `routes::admin::ListQuery` added a public `before_id: Option<i64>`
+  field; library callers constructing `ListQuery` literally must supply it.
 
 ## [0.3.0] - 2026-12-24
 

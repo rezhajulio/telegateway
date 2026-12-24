@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 use crate::config::BotConfig;
 
-use super::{CircuitBreaker, Decision, OutboxRow, Store, now_millis};
+use super::{BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis};
 
 /// Minimum rows one drain pass claims at most; scales up with concurrency.
 const MIN_CLAIM_LIMIT: i64 = 32;
@@ -142,7 +142,7 @@ struct DispatcherInner {
     max_attempts: u32,
     poll_interval: Duration,
     notify: Arc<Notify>,
-    breaker: Mutex<CircuitBreaker>,
+    breaker: Arc<Mutex<CircuitBreaker>>,
 }
 
 impl Dispatcher {
@@ -167,7 +167,7 @@ impl Dispatcher {
                 max_attempts,
                 poll_interval: poll_interval.max(Duration::from_millis(1)),
                 notify,
-                breaker: Mutex::new(breaker),
+                breaker: Arc::new(Mutex::new(breaker)),
             }),
             concurrency: 1,
         }
@@ -176,6 +176,16 @@ impl Dispatcher {
     /// The bot id this dispatcher serves.
     pub fn bot_id(&self) -> &str {
         &self.inner.bot.id
+    }
+
+    /// Return a shared, read-only handle to this dispatcher's circuit breaker.
+    pub fn breaker_handle(&self) -> BreakerHandle {
+        BreakerHandle::new(Arc::clone(&self.inner.breaker))
+    }
+
+    /// Inspect this dispatcher's live circuit-breaker state.
+    pub fn breaker_state(&self) -> BreakerState {
+        self.inner.lock_breaker().state(Instant::now())
     }
 
     /// Set bounded delivery concurrency. Clamped to at least 1.

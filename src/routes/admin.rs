@@ -14,10 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    outbox::{OUTBOX_STATUSES, deliver_payload},
+    outbox::{BreakerHandle, BreakerState, OUTBOX_STATUSES, OutboxCounts, deliver_payload},
     state::AppState,
     telegram,
 };
+
+const DEFAULT_REQUEUE_LIMIT: i64 = 100;
+const MAX_REQUEUE_LIMIT: i64 = 500;
+const MAX_REQUEUE_IDS: usize = 500;
 
 /// Query parameters for the outbox listing.
 #[derive(Debug, Deserialize)]
@@ -27,6 +31,9 @@ pub struct ListQuery {
     pub status: Option<String>,
     /// Filter to one bot.
     pub bot_id: Option<String>,
+    /// Cursor for pagination: return only rows with `id < before_id`.
+    /// Must be a positive integer when provided.
+    pub before_id: Option<i64>,
     /// Max rows, clamped to 1..=500. Defaults to 50.
     pub limit: Option<i64>,
 }
@@ -46,11 +53,20 @@ pub async fn list_outbox(
         )
             .into_response();
     }
+    if let Some(before_id) = query.before_id
+        && before_id <= 0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "before_id must be a positive integer",
+        )
+            .into_response();
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
 
     match state
         .store
-        .list(status, query.bot_id.as_deref(), limit)
+        .list_before(status, query.bot_id.as_deref(), query.before_id, limit)
         .await
     {
         Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
@@ -181,6 +197,153 @@ pub async fn replay(State(state): State<AppState>, body: Bytes) -> Response {
         )
             .into_response(),
     }
+}
+
+/// Body of a bulk dead-letter requeue request.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequeueRequest {
+    /// Bot whose dead-lettered updates should be requeued.
+    pub bot_id: String,
+    /// Optional list of specific `update_id`s to requeue (1..=500 entries).
+    /// Mutually exclusive with `limit`.
+    pub update_ids: Option<Vec<i64>>,
+    /// Optional maximum number of oldest dead rows to requeue (1..=500,
+    /// defaults to 100 when `update_ids` is omitted). Mutually exclusive with
+    /// `update_ids`.
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RequeueResponse {
+    ok: bool,
+    bot_id: String,
+    requeued: u64,
+}
+
+/// Bulk-requeue dead-lettered updates for a bot back to `pending` so the
+/// dispatcher retries them with reset attempts and backoff.
+///
+/// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
+#[tracing::instrument(name = "admin.requeue", skip(state, body))]
+pub async fn requeue(State(state): State<AppState>, body: Bytes) -> Response {
+    let req: RequeueRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid json body: {err}")).into_response();
+        }
+    };
+    let bot = match state.bot(&req.bot_id) {
+        Some(bot) => bot,
+        None => return (StatusCode::NOT_FOUND, "unknown bot").into_response(),
+    };
+
+    let (update_ids, limit) = match (req.update_ids.as_deref(), req.limit) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "pass at most one of `update_ids` and `limit`",
+            )
+                .into_response();
+        }
+        (Some(ids), None) => {
+            if ids.is_empty() {
+                return (StatusCode::BAD_REQUEST, "update_ids must not be empty").into_response();
+            }
+            if ids.len() > MAX_REQUEUE_IDS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("update_ids cannot exceed {MAX_REQUEUE_IDS} entries"),
+                )
+                    .into_response();
+            }
+            (Some(ids), 0)
+        }
+        (None, Some(limit)) => {
+            if !(1..=MAX_REQUEUE_LIMIT).contains(&limit) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("limit must be between 1 and {MAX_REQUEUE_LIMIT}"),
+                )
+                    .into_response();
+            }
+            (None, limit)
+        }
+        (None, None) => (None, DEFAULT_REQUEUE_LIMIT),
+    };
+
+    let requeued = match state.store.requeue_dead(&bot.id, update_ids, limit).await {
+        Ok(n) => n,
+        Err(err) => {
+            tracing::error!(bot_id = %bot.id, error = %err, "failed to requeue dead letters");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "outbox unavailable").into_response();
+        }
+    };
+
+    if requeued > 0 {
+        if let Some(notify) = state.notifies.get(&bot.id) {
+            notify.notify_one();
+        }
+        tracing::info!(bot_id = %bot.id, requeued, "requeued dead-letter updates");
+    }
+
+    (
+        StatusCode::OK,
+        Json(RequeueResponse {
+            ok: true,
+            bot_id: bot.id.clone(),
+            requeued,
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct StatusResponse {
+    bots: Vec<BotStatus>,
+}
+
+#[derive(Debug, Serialize)]
+struct BotStatus {
+    bot_id: String,
+    breaker: BreakerState,
+    outbox: OutboxCounts,
+}
+
+/// Return a per-bot operational status snapshot (circuit-breaker state and
+/// outbox counts by status), sorted by `bot_id`.
+///
+/// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
+#[tracing::instrument(name = "admin.status", skip(state))]
+pub async fn status(State(state): State<AppState>) -> Response {
+    let counts = match state.store.status_counts().await {
+        Ok(counts) => counts,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to query outbox status counts");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "outbox unavailable").into_response();
+        }
+    };
+
+    let mut bot_ids: Vec<&String> = state.bots.keys().collect();
+    bot_ids.sort();
+
+    let bots = bot_ids
+        .into_iter()
+        .map(|bot_id| {
+            let breaker = state
+                .breaker(bot_id)
+                .map(BreakerHandle::state)
+                .unwrap_or(BreakerState::Closed);
+            let outbox = counts.get(bot_id).copied().unwrap_or_default();
+            BotStatus {
+                bot_id: bot_id.clone(),
+                breaker,
+                outbox,
+            }
+        })
+        .collect();
+
+    (StatusCode::OK, Json(StatusResponse { bots })).into_response()
 }
 
 /// Middleware enforcing admin bearer-token authentication before any

@@ -77,18 +77,25 @@ token = "change-me-to-a-long-random-value-at-least-32-chars"
 
 ### List outbox rows
 
-`GET /outbox`: newest first.
+`GET /outbox`: newest first, with optional cursor pagination via `before_id`.
 
 ```sh
 curl -H "Authorization: Bearer <token>" \
   'localhost:8080/outbox?status=dead&bot_id=demo&limit=20'
+
+# Next page using the last returned row's `id`:
+curl -H "Authorization: Bearer <token>" \
+  'localhost:8080/outbox?status=dead&bot_id=demo&limit=20&before_id=42'
 ```
 
-| Param    | Values                                              | Default |
-| -------- | --------------------------------------------------- | ------- |
-| `status` | `pending`, `in_flight`, `delivered`, `dead`, `all`   | `dead`  |
-| `bot_id` | bot id                                              | (all)   |
-| `limit`  | 1–500                                               | `50`    |
+| Param       | Values                                            | Default |
+| ----------- | ------------------------------------------------- | ------- |
+| `status`    | `pending`, `in_flight`, `delivered`, `dead`, `all` | `dead`  |
+| `bot_id`    | bot id                                            | (all)   |
+| `before_id` | positive integer row `id` (returns `id < before_id`) | (none) |
+| `limit`     | 1–500                                             | `50`    |
+
+Returns `400` if `status` is unrecognized or `before_id <= 0`.
 
 ```json
 [
@@ -142,3 +149,77 @@ Exactly one of `update_id` and `payload` is required.
 Only stored updates within retention can be replayed by id: delivered
 rows are pruned after `outbox.delivered_retention_days` (default 7),
 dead letters after 30 days or beyond `outbox.max_dead_letters` per bot.
+
+### Bulk requeue dead letters
+
+`POST /outbox/requeue`: reset dead-lettered rows for a bot back to `pending`
+(`attempts = 0`, `next_attempt_at = null`, `last_error = null`) and wake the
+bot's dispatcher for asynchronous delivery. Non-dead rows are untouched.
+
+Requeue up to N oldest dead letters (defaults to 100 when omitted):
+
+```sh
+curl -X POST localhost:8080/outbox/requeue \
+  -H "Authorization: Bearer <token>" \
+  -H 'content-type: application/json' \
+  -d '{"bot_id":"demo","limit":50}'
+```
+
+Or requeue specific `update_id`s:
+
+```sh
+curl -X POST localhost:8080/outbox/requeue \
+  -H "Authorization: Bearer <token>" \
+  -H 'content-type: application/json' \
+  -d '{"bot_id":"demo","update_ids":[123,124,125]}'
+```
+
+| Field        | Type      | Description |
+| ------------ | --------- | ----------- |
+| `bot_id`     | string    | Required. Configured bot id. |
+| `update_ids` | integer[] | Optional list of 1–500 `update_id`s to requeue. Mutually exclusive with `limit`. |
+| `limit`      | integer   | Optional max oldest dead rows to requeue (1–500; default `100` when `update_ids` is omitted). Mutually exclusive with `update_ids`. |
+
+Unknown JSON fields are rejected (`400`).
+
+| Status | Meaning |
+| ------ | ------- |
+| `200`  | Requeued: `{"ok":true,"bot_id":"demo","requeued":3}` |
+| `400`  | Invalid JSON, unknown field, both `update_ids` and `limit` passed, empty/`>500` `update_ids`, or `limit` outside `1..=500`. |
+| `401`  | Bad admin token. |
+| `404`  | Unknown bot. |
+| `500`  | Outbox unavailable. |
+
+### Operational status summary
+
+`GET /status`: returns every configured bot (sorted by `bot_id`) with its live
+circuit-breaker state (`closed`, `open`, or `half_open`) and per-status outbox
+row counts (zero-filled for idle bots).
+
+```sh
+curl -H "Authorization: Bearer <token>" \
+  localhost:8080/status
+```
+
+```json
+{
+  "bots": [
+    {
+      "bot_id": "demo",
+      "breaker": "closed",
+      "outbox": {
+        "pending": 0,
+        "in_flight": 0,
+        "delivered": 12,
+        "dead": 1
+      }
+    }
+  ]
+}
+```
+
+| Status | Meaning |
+| ------ | ------- |
+| `200`  | Per-bot status summary JSON. |
+| `401`  | Bad admin token. |
+| `500`  | Outbox unavailable. |
