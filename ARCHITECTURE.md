@@ -94,7 +94,8 @@ Response contract with Telegram:
 | `state`           | Shared `AppState` injected into every handler.                        |
 | `routes::health`  | `/healthz` (liveness) and `/readyz` (readiness, checks the outbox).   |
 | `routes::webhook` | The ingress handler: authenticate → adapt → admit → persist → log.    |
-| `routes::admin`   | `/outbox` listing (with cursor pagination), `/outbox/replay`, `/outbox/requeue`, and `/status`, bearer-token guarded. |
+| `routes::admin`   | `/outbox` listing (with cursor pagination), `/outbox/replay`, `/outbox/requeue`, `/status`, and optional `/metrics`, bearer-token guarded. |
+| `metrics`         | Lock-free in-process atomic registry and Prometheus text exposition renderer. |
 | `outbox::store`   | SQLite persistence: insert, atomic claim, retry bookkeeping, prune.    |
 | `outbox::dispatch`| Per-bot delivery tasks with exponential-backoff retries; janitor and stale-claim sweeper. |
 | `outbox::breaker` | Per-bot circuit breaker: fast-fail while downstream is down.          |
@@ -204,16 +205,27 @@ Bots without a token are skipped.
 - OpenTelemetry (optional, via `[otel]`): traces and metrics exported over
   OTLP/HTTP to a collector. Spans cover ingress, delivery, breaker probes,
   replays, and webhook registration; metrics are per-bot counters (accepted,
-  delivered, failed, dead-lettered, replayed), delivery latency, pending
-  outbox depth, and breaker state (0 closed / 1 open / 2 half-open).
-Downstream requests carry W3C `traceparent` headers. Export is batched and
-async — a dead collector only drops telemetry, never requests. Outbox gauge
-reports 0 for idle bots. SIGTERM / SIGINT trigger graceful shutdown with
-provider flush; dispatchers finish any in-flight delivery before stopping.
-If a dispatcher task exits unexpectedly, the process terminates with non-zero
-status so the orchestrator can restart it. SIGHUP triggers live reloading of
-all configured TLS certificate and private key files (`[tls]` and any custom
-`[admin.tls]`).
+  delivered, failed, dead-lettered, replayed, rate-limited, duplicate, shed,
+  and webhook ingress validation rejections by `reason`), delivery latency,
+  pending and dead-lettered outbox depth (refreshed together in a single SQLite
+  query via `Store::gauge_counts`), and breaker state (0 closed / 1 open / 2
+  half-open). To prevent cardinality explosions, HTTP 404 rejections for
+  unconfigured bots record only `reason="unknown_bot"` and never attach the
+  untrusted `bot_id` path parameter.
+- Prometheus scrape endpoint (optional, via `[admin] metrics = true`): mounts
+  `GET /metrics` on the admin router (guarded by `require_admin_auth` and
+  isolated on `admin.listen` when configured), backed by a zero-dependency
+  lock-free `MetricsRegistry` plus live SQLite `Store::gauge_counts()` reads
+  (degrading gracefully to in-memory counters and breaker state if SQLite is
+  unavailable). Works independently of `[otel]`.
+- Downstream requests carry W3C `traceparent` headers. Export is batched and
+  async — a dead collector only drops telemetry, never requests. Outbox gauges
+  report 0 for idle bots. SIGTERM / SIGINT trigger graceful shutdown with
+  provider flush; dispatchers finish any in-flight delivery before stopping.
+  If a dispatcher task exits unexpectedly, the process terminates with non-zero
+  status so the orchestrator can restart it. SIGHUP triggers live reloading of
+  all configured TLS certificate and private key files (`[tls]` and any custom
+  `[admin.tls]`).
 ## 11. Failure handling
 
 - The outbox is the durability boundary: once Telegram gets a 200, the

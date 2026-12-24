@@ -8,6 +8,7 @@
 //! retries, per-bot circuit breakers, and optional OpenTelemetry export.
 pub mod app;
 pub mod config;
+pub mod metrics;
 pub mod otel;
 pub mod outbox;
 pub mod policy;

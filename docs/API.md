@@ -73,6 +73,7 @@ token = "change-me-to-a-long-random-value-at-least-32-chars"
 # [admin.tls]
 # cert_path = "/etc/telegateway/admin-fullchain.pem"
 # key_path = "/etc/telegateway/admin-privkey.pem"
+# metrics = true
 ```
 
 ### List outbox rows
@@ -251,3 +252,82 @@ curl -H "Authorization: Bearer <token>" \
 | `200`  | Per-bot status summary JSON. |
 | `401`  | Bad admin token. |
 | `500`  | Outbox unavailable. |
+
+### Prometheus metrics
+
+`GET /metrics`: scrape operational counters and gauges in Prometheus text
+exposition format (`text/plain; version=0.0.4; charset=utf-8`). Mounted only
+when `[admin]` is configured with `metrics = true`, guarded by the admin bearer
+token, and isolated on `admin.listen` if configured. Works even when `[otel]` is
+not configured.
+
+```sh
+curl -H "Authorization: Bearer <token>" localhost:9090/metrics
+```
+
+Sample output:
+
+```prometheus
+# HELP telegateway_updates_accepted_total Updates accepted into the outbox.
+# TYPE telegateway_updates_accepted_total counter
+telegateway_updates_accepted_total{bot_id="demo"} 42
+# HELP telegateway_updates_delivered_total Updates delivered downstream.
+# TYPE telegateway_updates_delivered_total counter
+telegateway_updates_delivered_total{bot_id="demo"} 40
+# HELP telegateway_updates_failed_total Delivery attempts that failed.
+# TYPE telegateway_updates_failed_total counter
+telegateway_updates_failed_total{bot_id="demo"} 2
+# HELP telegateway_updates_dead_lettered_total Updates that exhausted retries or failed permanently.
+# TYPE telegateway_updates_dead_lettered_total counter
+telegateway_updates_dead_lettered_total{bot_id="demo"} 1
+# HELP telegateway_updates_replayed_total Admin replay deliveries.
+# TYPE telegateway_updates_replayed_total counter
+telegateway_updates_replayed_total{bot_id="demo"} 1
+# HELP telegateway_updates_rate_limited_total Updates rejected by per-chat rate limiting.
+# TYPE telegateway_updates_rate_limited_total counter
+telegateway_updates_rate_limited_total{bot_id="demo"} 3
+# HELP telegateway_updates_duplicate_total Duplicate updates ignored on ingress.
+# TYPE telegateway_updates_duplicate_total counter
+telegateway_updates_duplicate_total{bot_id="demo"} 4
+# HELP telegateway_updates_shed_total Updates shed with HTTP 503 due to queue cap or outbox error.
+# TYPE telegateway_updates_shed_total counter
+telegateway_updates_shed_total{bot_id="demo"} 0
+# HELP telegateway_updates_rejected_total Inbound webhook requests rejected by ingress validation (unknown bot, bad secret, invalid UTF-8, or malformed update).
+# TYPE telegateway_updates_rejected_total counter
+telegateway_updates_rejected_total{bot_id="demo",reason="bad_secret"} 0
+telegateway_updates_rejected_total{bot_id="demo",reason="invalid_utf8"} 0
+telegateway_updates_rejected_total{bot_id="demo",reason="bad_envelope"} 0
+telegateway_updates_rejected_total{reason="unknown_bot"} 1
+# HELP telegateway_breaker_state Circuit breaker state per bot: 0 closed, 1 open, 2 half-open.
+# TYPE telegateway_breaker_state gauge
+telegateway_breaker_state{bot_id="demo"} 0
+# HELP telegateway_outbox_pending Pending outbox rows per bot.
+# TYPE telegateway_outbox_pending gauge
+telegateway_outbox_pending{bot_id="demo"} 1
+# HELP telegateway_outbox_dead Dead-lettered outbox rows per bot.
+# TYPE telegateway_outbox_dead gauge
+telegateway_outbox_dead{bot_id="demo"} 1
+```
+
+Notes:
+- For `reason="unknown_bot"` (HTTP 404), the untrusted path parameter is never
+  attached as a `bot_id` label so metric cardinality remains strictly bounded.
+- `telegateway_updates_rejected_total` counts webhook requests rejected during
+  ingress validation (`unknown_bot`, `bad_secret`, `invalid_utf8`,
+  `bad_envelope`); middleware-level 4xx responses (such as `413 Payload Too
+  Large`, `405 Method Not Allowed`, or non-webhook `404`s) are not counted.
+- In-process Prometheus counters reset to `0` on process restart (use `rate()`
+  or `increase()` in PromQL); `telegateway_outbox_pending` and
+  `telegateway_outbox_dead` are queried live from SQLite on each scrape.
+- Delivery latency histograms (`telegateway.delivery.latency`) are exported via
+  OpenTelemetry (`[otel]`) rather than `/metrics`.
+- If the outbox database is temporarily unavailable during a scrape, `/metrics`
+  degrades gracefully: it logs a warning and still returns `200` with all
+  in-memory counters and `telegateway_breaker_state`, omitting
+  `telegateway_outbox_pending` and `telegateway_outbox_dead`.
+
+| Status | Meaning |
+| ------ | ------- |
+| `200`  | Prometheus text exposition payload (omits SQLite outbox gauges if DB is unavailable). |
+| `401`  | Bad or missing admin bearer token. |
+| `404`  | `admin.metrics` is `false` (or `[admin]` is absent). |

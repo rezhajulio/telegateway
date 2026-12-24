@@ -9,6 +9,8 @@ use tokio::sync::Notify;
 
 use crate::{
     config::BotConfig,
+    metrics::{MetricsRegistry, RejectionReason},
+    otel::BotRejectionAttrs,
     outbox::{BreakerHandle, Store},
     policy::AdmissionPolicy,
 };
@@ -30,6 +32,10 @@ pub struct AppState {
     pub breakers: Arc<HashMap<String, BreakerHandle>>,
     /// Precomputed OpenTelemetry attributes keyed by bot id.
     pub bot_attrs: Arc<HashMap<String, [KeyValue; 1]>>,
+    /// Precomputed OpenTelemetry rejection attributes keyed by bot id.
+    pub bot_rejection_attrs: Arc<HashMap<String, BotRejectionAttrs>>,
+    /// In-process atomic metrics registry (powers optional Prometheus `/metrics`).
+    pub metrics: Arc<MetricsRegistry>,
     /// Bearer token for the admin routes; `None` means they are not
     /// registered.
     pub admin_token: Option<String>,
@@ -51,5 +57,16 @@ impl AppState {
     /// Look up precomputed OpenTelemetry attributes for a bot id.
     pub fn bot_attrs(&self, id: &str) -> Option<&[KeyValue; 1]> {
         self.bot_attrs.get(id)
+    }
+
+    /// Look up precomputed OpenTelemetry rejection attributes for a configured
+    /// bot and rejection reason without allocating.
+    pub fn bot_rejection_attrs(&self, id: &str, reason: RejectionReason) -> Option<&[KeyValue]> {
+        if reason == RejectionReason::UnknownBot {
+            return Some(crate::otel::unknown_bot_rejection_attrs());
+        }
+        self.bot_rejection_attrs
+            .get(id)
+            .map(|attrs| attrs.for_reason(reason))
     }
 }

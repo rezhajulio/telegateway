@@ -64,6 +64,7 @@ machine. Bots without a token are skipped.
 | `POST` | `/outbox/replay`    | Replay an update synchronously (admin token only; on admin listener if configured). |
 | `POST` | `/outbox/requeue`   | Bulk-requeue dead-lettered updates for a bot (admin token only; on admin listener if configured). |
 | `GET`  | `/status`           | Per-bot circuit-breaker state and outbox counts summary (admin token only; on admin listener if configured). |
+| `GET`  | `/metrics`          | Prometheus text scrape endpoint (when `admin.metrics = true`; admin token only; on admin listener if configured). |
 ### Webhook response contract
 
 | Status | Meaning                                                        |
@@ -99,7 +100,7 @@ same chat; `update_ids` mode is idempotent on retry, whereas `limit` mode is
 **not** idempotent on retry (a timeout-then-retry requeues the next batch, and
 the returned `update_ids` list serves as the audit trail). See
 [docs/API.md](docs/API.md) for the full API reference: webhook ingress, probes,
-outbox listing, replay, bulk requeue, and `/status`.
+outbox listing, replay, bulk requeue, `/status`, and `/metrics`.
 
 ## Configuration
 
@@ -118,6 +119,7 @@ in_flight_max_age_secs = 600 # an in-flight claim older than this is requeued
 # token = "change-me-to-a-long-random-value-at-least-32-chars"
 # listen = "127.0.0.1:9090"    # optional separate listener for admin routes
 # tls = false                  # optional: false (plain HTTP), true (require [tls]), or [admin.tls] table
+# metrics = true               # optional Prometheus /metrics scrape endpoint
 [[bots]]
 id = "mediadownloadbot"
 downstream_url = "http://127.0.0.1:8081/webhook"
@@ -140,9 +142,10 @@ rate_limit_per_minute = 30
 | `circuit_breaker.failure_threshold` | Consecutive failures that trip the breaker (default `5`, min `1`). |
 | `circuit_breaker.cooldown_secs` | Pause before a recovery probe (default `60`, min `1`). |
 | `circuit_breaker.max_cooldown_secs` | Cap for doubling cooldown (default `600`, must be `>= cooldown_secs`). |
-| `admin.token`                | Bearer token for the admin API (`/outbox`, `/outbox/replay`, `/outbox/requeue`, `/status`; min 32 printable non-whitespace ASCII chars). Routes absent when unset. |
+| `admin.token`                | Bearer token for the admin API (`/outbox`, `/outbox/replay`, `/outbox/requeue`, `/status`, and optional `/metrics`; min 32 printable non-whitespace ASCII chars). Routes absent when unset. |
 | `admin.listen`               | Optional separate address for admin API; absent from public listener when set. |
 | `admin.tls`                  | Optional TLS override for `admin.listen` (requires `admin.listen`). Omitted: inherit top-level `[tls]`; `false`: plain HTTP; `true`: require inheriting `[tls]`; `[admin.tls]` table with `cert_path` and `key_path`: dedicated certificate and key. |
+| `admin.metrics`              | Expose Prometheus `GET /metrics` on the admin router (default `false`). |
 | `otel.endpoint`              | OTLP/HTTP collector base URL for traces and metrics. Export off when unset. |
 | `otel.service_name`          | `service.name` resource attribute (default `telegateway`).  |
 | `bots[].id`                  | Public id used in the webhook route. Must be unique.         |
@@ -154,7 +157,7 @@ rate_limit_per_minute = 30
 
 Set `RUST_LOG` to control log verbosity, e.g. `RUST_LOG=telegateway=debug`.
 
-### OpenTelemetry
+### OpenTelemetry & Prometheus
 
 Point the gateway at an OTLP/HTTP collector to export traces and metrics:
 
@@ -167,11 +170,21 @@ endpoint = "http://localhost:4318"
 Spans cover webhook ingress, outbox deliveries, breaker probes, replays,
 and Telegram registrations, with `bot_id` and `update_id` as attributes.
 Metrics include per-bot counters (accepted, delivered, failed,
-dead-lettered, replayed), delivery latency, pending outbox depth, and
-breaker state. Outbound requests carry W3C `traceparent` headers so your
-bots can continue the trace. Without `[otel]`, nothing leaves the process
-and every instrument is a no-op. A dead collector only drops telemetry —
-it never breaks the gateway.
+dead-lettered, replayed, rate-limited, duplicate, shed, and webhook
+ingress validation rejections by reason: unknown bot, bad secret, invalid
+UTF-8, or malformed update), delivery latency, pending and dead-lettered
+outbox depth, and breaker state. Outbound requests carry W3C `traceparent`
+headers so your bots can continue the trace. Without `[otel]`, nothing
+leaves the process and every OTel instrument is a no-op. A dead collector
+only drops telemetry — it never breaks the gateway.
+
+For pull-based scraping without running an OTel collector, set
+`metrics = true` under `[admin]` to expose `GET /metrics` in Prometheus text
+format (guarded by the admin bearer token and isolated on `admin.listen`
+when set). Prometheus counters are tracked in memory and reset on process
+restart, and delivery latency histograms are exported via `[otel]` rather
+than `/metrics`. See [docs/API.md](docs/API.md#prometheus-metrics) for the
+full metric list and sample output.
 
 ### TLS
 
