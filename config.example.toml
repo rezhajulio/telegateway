@@ -69,6 +69,20 @@ downstream_url = "http://127.0.0.1:8081/webhook"
 webhook_secret = "change_me_to_a_long_random_value"
 # Token-bucket quota per chat, refilled every minute.
 rate_limit_per_minute = 30
+# Optional burst cap for the per-chat limiter (1..=rate_limit_per_minute). Defaults to rate_limit_per_minute.
+# rate_limit_burst = 5
+# Optional aggregate rate limit across all chats for this bot, refilled every minute (>= 1).
+# global_rate_limit_per_minute = 300
+# Optional per-bot downstream HTTP delivery timeout in seconds (1-300; default 25).
+# delivery_timeout_secs = 25
+# Optional per-bot override for outbox.delivery_concurrency (1-64).
+# delivery_concurrency = 4
+# Optional per-bot override for outbox.max_pending (>= 1).
+# max_pending = 5000
+# Optional unique per-bot shared secret for HMAC-SHA256 downstream signing (32-256 printable non-whitespace ASCII).
+# When set, outbound requests carry `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>`
+# over "{bot_id}.{timestamp}.{update_id}.{raw_body}".
+# downstream_secret = "change_me_to_a_downstream_hmac_secret"
 
 # [[bots]]
 # id = "second-bot"

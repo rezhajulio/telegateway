@@ -29,22 +29,64 @@ Ingress validates the bot and secret before parsing the request body. The stored
 and forwarded payload is the original bytes Telegram sent (no re-serialization).
 Rate limiting keys on chat or, when absent, the sending user; duplicate updates
 are checked before the limiter consumes quota, and the limiter's memory is pruned
-hourly.
+hourly. When `bots[].global_rate_limit_per_minute` is set, the per-chat bucket is
+checked before the aggregate per-bot bucket: if the global limiter rejects a
+request after the per-chat limiter admitted it, that request still consumes a
+per-chat token (intentional ordering so a single spamming chat cannot exhaust the
+bot's global bucket).
 
 Accepted updates are delivered to the downstream bot asynchronously with
 retries. The `200` means "durable", not "delivered". Forwarded requests
-carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. Delivery is
-at-least-once and preserves per-chat order (with configurable
-`outbox.delivery_concurrency` across different chats); downstream bots must
-deduplicate on `update_id`. The dedupe window equals delivered-row retention:
-rows are pruned after `outbox.delivered_retention_days` (default 7), so
-redeliveries of older updates are re-processed — at-least-once semantics.
-Outbound requests do not follow redirects, enforce a 5s connect timeout and a
-25s delivery timeout (inbound HTTP requests time out with `504` after 30s;
-replay returns `502` on downstream failure or timeout).
-Downstream 4xx responses (except 408/425/429) dead-letter immediately and do not
-trip the circuit breaker. `Retry-After` headers on 429/503 are honored. Delivery
-errors never leak downstream or Telegram URLs.
+carry `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers. When
+`bots[].downstream_secret` (32–256 printable non-whitespace ASCII characters) is
+configured for a bot, every outbound delivery attempt (including retries and
+`/outbox/replay`) also carries:
+
+```text
+X-Telegateway-Timestamp: <unix epoch seconds>
+X-Telegateway-Signature: sha256=<64 lowercase hex chars>
+```
+
+computed as `sha256=HMAC_SHA256(secret, "{bot_id}.{timestamp}.{update_id}.{raw_body}")`,
+where `{bot_id}` is `X-Telegateway-Bot`, `{timestamp}` is the decimal Unix
+epoch seconds in `X-Telegateway-Timestamp` (generated freshly on every delivery
+attempt), `{update_id}` is the decimal `X-Telegateway-Update-Id` value, and
+`{raw_body}` is the exact UTF-8 JSON body sent downstream. When
+`downstream_secret` is unset, both headers are omitted.
+
+To verify signed deliveries downstream:
+
+1. Require both `X-Telegateway-Signature` and `X-Telegateway-Timestamp` headers
+   to be present (reject requests missing either header).
+2. Parse `X-Telegateway-Timestamp` as an integer Unix timestamp and reject
+   requests outside an acceptable clock-skew window (e.g., ±5 minutes) to prevent
+   replay attacks.
+3. Recompute HMAC-SHA256 over
+   `"{X-Telegateway-Bot}.{X-Telegateway-Timestamp}.{update_id}.{raw_body}"`
+   using the raw request bytes on the wire and compare against
+   `X-Telegateway-Signature` in constant time.
+4. Use a unique `downstream_secret` per bot and deduplicate on
+   `(bot_id, update_id)`. Note that ad-hoc `POST /outbox/replay` calls with a
+   JSON `payload` sign the reserialized JSON body actually transmitted on the
+   wire.
+
+Delivery is at-least-once and preserves per-chat order (with configurable
+`outbox.delivery_concurrency` across different chats, overridable per bot via
+`bots[].delivery_concurrency`); downstream bots must deduplicate on
+`(bot_id, update_id)`. The dedupe window equals delivered-row retention: rows
+are pruned after `outbox.delivered_retention_days` (default 7), so redeliveries
+of older updates are re-processed — at-least-once semantics. Outbound requests
+do not follow redirects, enforce a 5s connect timeout and a 25s default delivery
+timeout (overridable per bot via `bots[].delivery_timeout_secs`, 1–300s).
+Inbound HTTP requests time out with `504` after 30s: because
+`POST /outbox/replay` awaits delivery synchronously under this 30-second inbound
+`TimeoutLayer`, bots configured with `delivery_timeout_secs > 25` may see HTTP
+`504` on slow synchronous admin replays (while async outbox delivery honors the
+full `delivery_timeout_secs` up to 300s; otherwise replay returns `502` on
+downstream failure or timeout). Downstream 4xx responses (except 408/425/429)
+dead-letter immediately and do not trip the circuit breaker. `Retry-After`
+headers on 429/503 are honored. Delivery errors never leak downstream or
+Telegram URLs.
 
 ## Probes
 
@@ -150,6 +192,7 @@ Exactly one of `update_id` and `payload` is required.
 | `401`  | Bad admin token. |
 | `404`  | Unknown bot, or no stored update for the id. |
 | `502`  | Downstream failed: `{"ok":false,"bot_id":"demo","update_id":123,"error":"..."}` |
+| `504`  | Inbound 30s request timeout elapsed before synchronous replay finished (can occur when `delivery_timeout_secs > 25`). |
 
 Only stored updates within retention can be replayed by id: delivered
 rows are pruned after `outbox.delivered_retention_days` (default 7),

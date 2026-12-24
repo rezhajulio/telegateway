@@ -27,6 +27,9 @@ test = false
 
 [dependencies]
 anyhow = "1"
+# `hmac` is unconditionally compiled in `aws-lc-rs`; `aws-lc-sys` is already
+# unified via `rustls`, keeping zero extra crates and no `ring` dependency.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 clap = { version = "4", features = ["derive"] }

@@ -109,14 +109,18 @@ before answering Telegram, so a crashed or downed bot loses nothing.
 
 - **Ingest** writes the original raw JSON bytes with `INSERT OR IGNORE` on
   `(bot_id, update_id)`; a Telegram redelivery is a no-op. If a bot's pending
-  plus in-flight rows reach `outbox.max_pending`, new updates are shed with 503.
+  plus in-flight rows reach its effective cap (`bots[].max_pending`, falling
+  back to `outbox.max_pending`), new updates are shed with 503.
 - **Delivery** runs one task per bot. It claims due rows atomically
   (`UPDATE ... RETURNING`, bumping `attempts`), forwards each downstream
-  with a 5s connect timeout, 25s total timeout, no redirect following, and the
-  gateway correlation headers. Inbound request timeout yields status 504;
-  downstream delivery timeouts are retried in the outbox (or return 502 on
-  admin replay). Delivery errors strip downstream and Telegram URLs to
-  prevent credential leaks.
+  with a 5s connect timeout, a 25s default total timeout (overridable per bot
+  via `bots[].delivery_timeout_secs`, 1–300s), no redirect following, the
+  gateway correlation headers, and (when `bots[].downstream_secret` is set)
+  `X-Telegateway-Timestamp` and `X-Telegateway-Signature`. Inbound request
+  timeout yields status 504 (note that synchronous `POST /outbox/replay` runs
+  under this 30s inbound timeout); downstream delivery timeouts are retried in
+  the outbox (or return 502 on admin replay). Delivery errors strip downstream
+  and Telegram URLs to prevent credential leaks.
 - **Downstream status**: 4xx responses (except 408, 425, 429) dead-letter
   immediately and do not trip the circuit breaker. `Retry-After` headers on
   429 and 503 are honored.
@@ -129,7 +133,9 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   `outbox.in_flight_max_age_secs` (default 600) every
   `outbox.in_flight_sweep_secs` (default 60), dead-lettering rows that
   exhausted `max_attempts` and requeuing the rest so one stuck claim cannot
-  head-of-line block later updates in its chat. Delivery is at-least-once;
+  head-of-line block later updates in its chat. On startup, the gateway warns
+  if `in_flight_max_age_secs` is at or below the maximum effective delivery
+  timeout across configured bots. Delivery is at-least-once;
   downstream bots dedupe on `update_id`.
 - **Circuit breaker**: each bot has an in-memory breaker (closed → open →
   half-open). After `circuit_breaker.failure_threshold` consecutive
@@ -143,7 +149,7 @@ before answering Telegram, so a crashed or downed bot loses nothing.
   `outbox.delivered_retention_days` (default 7) and dead letters after
   30 days or beyond `outbox.max_dead_letters` per bot (oldest first). The schema enforces a status CHECK constraint and has an
   index tuned for atomic claims.
-- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried or dead-lettered), with no ordering across chats. Delivery concurrency defaults to 1 (at most one delivery in flight at a time, draining claimed rows one chat group at a time — per-chat order is preserved, not global `update_id` order across chats); when configured higher, updates for different chats are delivered concurrently up to `outbox.delivery_concurrency`, while updates for the same chat remain strictly sequential in outbox insertion (`id`) order. Downstream must deduplicate on `update_id`.
+- **Ordering**: per-chat order is preserved (a failed row stops its chat's later rows until retried or dead-lettered), with no ordering across chats. Delivery concurrency defaults to 1 (at most one delivery in flight at a time, draining claimed rows one chat group at a time — per-chat order is preserved, not global `update_id` order across chats); when configured higher via `outbox.delivery_concurrency` or per-bot `bots[].delivery_concurrency`, updates for different chats are delivered concurrently up to that bound, while updates for the same chat remain strictly sequential in outbox insertion (`id`) order. Downstream must deduplicate on `update_id`.
 One crate, one binary.
 
 ## 7. Design patterns
@@ -158,7 +164,8 @@ solves:
   (authenticate → adapt → dedupe → admit → persist). Each stage either passes
   the request on or terminates it with a response.
 - **Strategy** — admission policy is selected per bot from configuration
-  (per-bot quotas over a shared token-bucket mechanism).
+  (per-bot quotas, optional burst caps, and optional aggregate bot limits over
+  a shared token-bucket mechanism).
 - **Adapter** — `telegram::envelope` / `telegram::envelope_from_str` convert
   Telegram's update JSON into the gateway's internal routing envelope. The
   gateway never interprets bot business logic; it only needs `update_id`,
@@ -192,6 +199,13 @@ Bots without a token are skipped.
 - The gateway adds `X-Telegateway-Bot` and `X-Telegateway-Update-Id` headers
   downstream so bots can correlate and deduplicate (`update_id` is unique per
   bot).
+- Optional downstream authentication: when `bots[].downstream_secret`
+  (32–256 printable non-whitespace ASCII characters) is configured, every
+  outbound delivery attempt (including retries and `/outbox/replay`) carries
+  `X-Telegateway-Timestamp` (fresh Unix epoch seconds) and
+  `X-Telegateway-Signature: sha256=<hex>`, an HMAC-SHA256 (`aws-lc-rs`) over
+  `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`. `downstream_secret` is
+  redacted in `Debug` output alongside `bot_token` and `webhook_secret`.
 - Outbound TLS uses Rustls (`aws-lc-rs`) with the platform certificate verifier; no OpenSSL dependency.
 
 ## 10. Observability

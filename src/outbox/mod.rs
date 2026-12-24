@@ -11,7 +11,7 @@ pub mod dispatch;
 mod store;
 
 pub use breaker::{BreakerHandle, BreakerState, CircuitBreaker, Decision};
-pub use dispatch::{DeliveryError, Dispatcher, deliver_payload};
+pub use dispatch::{DeliveryError, Dispatcher, deliver_payload, sign_downstream_payload};
 pub use store::{
     IngressPrecheck, InsertOutcome, OUTBOX_STATUSES, OutboxCounts, OutboxEntry, OutboxGaugeCounts,
     OutboxRow, Store,
@@ -30,6 +30,13 @@ pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 

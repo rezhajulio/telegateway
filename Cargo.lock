@@ -2609,6 +2609,7 @@ name = "telegateway"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "axum-server",
  "clap",

@@ -259,6 +259,12 @@ mod tests {
             webhook_secret: "secret123".to_owned(),
             rate_limit_per_minute: 30,
             allowed_updates: Some(vec!["message".to_owned(), "chat_member".to_owned()]),
+            rate_limit_burst: None,
+            global_rate_limit_per_minute: None,
+            delivery_timeout_secs: None,
+            delivery_concurrency: None,
+            max_pending: None,
+            downstream_secret: None,
         };
 
         let client = default_client();
@@ -301,6 +307,12 @@ mod tests {
             webhook_secret: "secret123".to_owned(),
             rate_limit_per_minute: 30,
             allowed_updates: None,
+            rate_limit_burst: None,
+            global_rate_limit_per_minute: None,
+            delivery_timeout_secs: None,
+            delivery_concurrency: None,
+            max_pending: None,
+            downstream_secret: None,
         };
 
         let client = default_client();
@@ -343,6 +355,12 @@ mod tests {
             webhook_secret: "secret123".to_owned(),
             rate_limit_per_minute: 30,
             allowed_updates: Some(vec![]),
+            rate_limit_burst: None,
+            global_rate_limit_per_minute: None,
+            delivery_timeout_secs: None,
+            delivery_concurrency: None,
+            max_pending: None,
+            downstream_secret: None,
         };
 
         let client = default_client();

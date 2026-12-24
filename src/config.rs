@@ -46,6 +46,10 @@ pub struct Config {
     pub otel: Option<OtelConfig>,
 }
 
+/// Default downstream HTTP delivery timeout in seconds when
+/// `BotConfig::delivery_timeout_secs` is unset.
+pub const DEFAULT_DELIVERY_TIMEOUT_SECS: u64 = 25;
+
 /// Configuration for a single downstream bot.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +72,30 @@ pub struct BotConfig {
     /// (all except chat_member, message_reaction, message_reaction_count), pass `[]`.
     #[serde(default)]
     pub allowed_updates: Option<Vec<String>>,
+    /// Optional burst cap for the per-chat rate limiter
+    /// (`1..=rate_limit_per_minute`). When unset, the burst defaults to
+    /// `rate_limit_per_minute`.
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
+    /// Optional aggregate rate limit across all chats for this bot, refilled
+    /// every minute (`>= 1`). When unset, only per-chat rate limiting applies.
+    #[serde(default)]
+    pub global_rate_limit_per_minute: Option<u32>,
+    /// Optional per-bot downstream HTTP delivery timeout in seconds
+    /// (`1..=300`). Defaults to [`DEFAULT_DELIVERY_TIMEOUT_SECS`] (25s).
+    #[serde(default)]
+    pub delivery_timeout_secs: Option<u64>,
+    /// Optional per-bot override for `outbox.delivery_concurrency` (`1..=64`).
+    #[serde(default)]
+    pub delivery_concurrency: Option<usize>,
+    /// Optional per-bot override for `outbox.max_pending` (`>= 1`).
+    #[serde(default)]
+    pub max_pending: Option<u64>,
+    /// Optional shared secret used to sign outbound downstream requests with
+    /// `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>`
+    /// HMAC-SHA256 headers (32-256 printable non-whitespace ASCII characters).
+    #[serde(default)]
+    pub downstream_secret: Option<String>,
 }
 
 impl fmt::Debug for BotConfig {
@@ -79,6 +107,18 @@ impl fmt::Debug for BotConfig {
             .field("webhook_secret", &"[REDACTED]")
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .field("allowed_updates", &self.allowed_updates)
+            .field("rate_limit_burst", &self.rate_limit_burst)
+            .field(
+                "global_rate_limit_per_minute",
+                &self.global_rate_limit_per_minute,
+            )
+            .field("delivery_timeout_secs", &self.delivery_timeout_secs)
+            .field("delivery_concurrency", &self.delivery_concurrency)
+            .field("max_pending", &self.max_pending)
+            .field(
+                "downstream_secret",
+                &self.downstream_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -458,6 +498,54 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
                 }
             }
         }
+        if let Some(burst) = bot.rate_limit_burst
+            && (burst == 0 || burst > bot.rate_limit_per_minute)
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `rate_limit_burst` must be between 1 and `rate_limit_per_minute` ({})",
+                bot.id, bot.rate_limit_per_minute
+            )));
+        }
+        if let Some(global_limit) = bot.global_rate_limit_per_minute
+            && global_limit == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `global_rate_limit_per_minute` must be at least 1",
+                bot.id
+            )));
+        }
+        if let Some(timeout) = bot.delivery_timeout_secs
+            && !(1..=300).contains(&timeout)
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `delivery_timeout_secs` must be between 1 and 300",
+                bot.id
+            )));
+        }
+        if let Some(concurrency) = bot.delivery_concurrency
+            && !(1..=64).contains(&concurrency)
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `delivery_concurrency` must be between 1 and 64",
+                bot.id
+            )));
+        }
+        if let Some(max_pending) = bot.max_pending
+            && max_pending == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `max_pending` must be at least 1",
+                bot.id
+            )));
+        }
+        if let Some(secret) = &bot.downstream_secret
+            && !is_valid_downstream_secret(secret)
+        {
+            return Err(ConfigError::Validation(format!(
+                "bot `{}`: `downstream_secret` must contain 32-256 printable non-whitespace ASCII characters",
+                bot.id
+            )));
+        }
     }
 
     if config.auto_register
@@ -638,6 +726,10 @@ fn is_valid_webhook_secret(secret: &str) -> bool {
         && secret
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_valid_downstream_secret(secret: &str) -> bool {
+    (32..=256).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Known Telegram Update types per Bot API 10.3 specification.
@@ -1291,6 +1383,7 @@ id = "demo"
 bot_token = "bot-secret-token-value-12345"
 downstream_url = "http://bot-user:bot-pass@127.0.0.1:8081/webhook?secret=query-secret"
 webhook_secret = "webhook-secret-value-12345"
+downstream_secret = "downstream-hmac-secret-value-98765"
 "#;
         let config: Config = toml::from_str(text).unwrap();
         validate(&config).unwrap();
@@ -1298,6 +1391,7 @@ webhook_secret = "webhook-secret-value-12345"
         assert!(!debug.contains("admin-secret-token-value-must-be-32-chars-long"));
         assert!(!debug.contains("bot-secret-token-value-12345"));
         assert!(!debug.contains("webhook-secret-value-12345"));
+        assert!(!debug.contains("downstream-hmac-secret-value-98765"));
         assert!(!debug.contains("bot-user"));
         assert!(!debug.contains("bot-pass"));
         assert!(!debug.contains("query-secret"));
@@ -1557,5 +1651,144 @@ webhook_secret = "webhook-secret-value-12345"
             matches!(&err, ConfigError::Parse(e) if e.message().contains("unknown field `metric`")),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parses_valid_per_bot_overrides() {
+        let secret = "hmac-key!@#12345678901234567890123456";
+        let text = format!(
+            "{}\nrate_limit_burst = 5\nglobal_rate_limit_per_minute = 120\n\
+             delivery_timeout_secs = 45\ndelivery_concurrency = 8\nmax_pending = 500\n\
+             downstream_secret = \"{secret}\"\n",
+            valid_toml()
+        );
+        let config = load_from_str(&text).unwrap();
+        let bot = &config.bots[0];
+        assert_eq!(bot.rate_limit_burst, Some(5));
+        assert_eq!(bot.global_rate_limit_per_minute, Some(120));
+        assert_eq!(bot.delivery_timeout_secs, Some(45));
+        assert_eq!(bot.delivery_concurrency, Some(8));
+        assert_eq!(bot.max_pending, Some(500));
+        assert_eq!(bot.downstream_secret.as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn validates_bot_delivery_timeout_secs() {
+        for ok in [1, 25, 300] {
+            let text = format!("{}\ndelivery_timeout_secs = {ok}\n", valid_toml());
+            load_from_str(&text).unwrap();
+        }
+        for bad in [0, 301] {
+            let text = format!("{}\ndelivery_timeout_secs = {bad}\n", valid_toml());
+            assert!(
+                matches!(load_from_str(&text), Err(ConfigError::Validation(msg)) if msg.contains("delivery_timeout_secs")),
+                "expected delivery_timeout_secs={bad} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_bot_delivery_concurrency() {
+        for ok in [1, 64] {
+            let text = format!("{}\ndelivery_concurrency = {ok}\n", valid_toml());
+            load_from_str(&text).unwrap();
+        }
+        for bad in [0, 65] {
+            let text = format!("{}\ndelivery_concurrency = {bad}\n", valid_toml());
+            assert!(
+                matches!(load_from_str(&text), Err(ConfigError::Validation(msg)) if msg.contains("delivery_concurrency")),
+                "expected delivery_concurrency={bad} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_bot_max_pending() {
+        let ok = format!("{}\nmax_pending = 1\n", valid_toml());
+        load_from_str(&ok).unwrap();
+
+        let bad = format!("{}\nmax_pending = 0\n", valid_toml());
+        assert!(
+            matches!(load_from_str(&bad), Err(ConfigError::Validation(msg)) if msg.contains("max_pending"))
+        );
+    }
+
+    #[test]
+    fn validates_bot_rate_limit_burst_and_global_limit() {
+        // valid_toml() has rate_limit_per_minute = 30.
+        // Lower bound (1) and upper bound (== rate_limit_per_minute) both pass.
+        for ok_burst in [1, 30] {
+            let ok = format!(
+                "{}\nrate_limit_burst = {ok_burst}\nglobal_rate_limit_per_minute = 1\n",
+                valid_toml()
+            );
+            load_from_str(&ok).unwrap();
+        }
+
+        // 0 and rate_limit_per_minute + 1 both fail.
+        for bad_burst in [0, 31] {
+            let text = format!("{}\nrate_limit_burst = {bad_burst}\n", valid_toml());
+            assert!(
+                matches!(load_from_str(&text), Err(ConfigError::Validation(msg)) if msg.contains("rate_limit_burst")),
+                "expected rate_limit_burst={bad_burst} to fail"
+            );
+        }
+
+        let bad_global = format!("{}\nglobal_rate_limit_per_minute = 0\n", valid_toml());
+        assert!(
+            matches!(load_from_str(&bad_global), Err(ConfigError::Validation(msg)) if msg.contains("global_rate_limit_per_minute"))
+        );
+    }
+
+    #[test]
+    fn validates_bot_downstream_secret() {
+        // 32 and 256 printable non-whitespace ASCII chars succeed.
+        let min = "k".repeat(32);
+        let min_toml = format!("{}\ndownstream_secret = \"{min}\"\n", valid_toml());
+        load_from_str(&min_toml).unwrap();
+        let max = "k".repeat(256);
+        let max_toml = format!("{}\ndownstream_secret = \"{max}\"\n", valid_toml());
+        load_from_str(&max_toml).unwrap();
+
+        // Empty, 31 chars, whitespace, non-ASCII, and >256 chars fail.
+        let short_31 = "k".repeat(31);
+        let with_space = format!("has space{}", "k".repeat(25));
+        let with_tab = format!("tab\there{}", "k".repeat(25));
+        let non_ascii = format!("non-ascii-é{}", "k".repeat(25));
+        let too_long = "k".repeat(257);
+        for bad in [
+            "",
+            short_31.as_str(),
+            with_space.as_str(),
+            with_tab.as_str(),
+            non_ascii.as_str(),
+            too_long.as_str(),
+        ] {
+            let text = format!(
+                "{}\ndownstream_secret = {}\n",
+                valid_toml(),
+                serde_json::to_string(bad).unwrap()
+            );
+            assert!(
+                matches!(load_from_str(&text), Err(ConfigError::Validation(msg)) if msg.contains("downstream_secret")),
+                "expected downstream_secret={bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_typos_in_new_per_bot_fields() {
+        for (typo, line) in [
+            ("deliver_timeout_secs", "deliver_timeout_secs = 10"),
+            ("downstream_scret", "downstream_scret = \"abc\""),
+            ("rate_limit_brust", "rate_limit_brust = 5"),
+        ] {
+            let text = format!("{}\n{line}\n", valid_toml());
+            let err = load_from_str(&text).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Parse(e) if e.message().contains(&format!("unknown field `{typo}`"))),
+                "unexpected error for `{typo}`: {err}"
+            );
+        }
     }
 }
