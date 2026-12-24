@@ -391,25 +391,32 @@ pub async fn status(State(state): State<AppState>) -> Response {
 /// Prometheus text exposition endpoint (`GET /metrics`).
 ///
 /// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
+/// If querying the outbox database fails, logs a warning and still returns
+/// `200 OK` with all in-memory counters and circuit breaker gauges while
+/// omitting the SQLite-backed outbox gauge families.
+///
+/// Note: `/status` computes live breaker state under the breaker mutex, whereas
+/// `/metrics` renders the dispatcher's last-recorded breaker state from
+/// `MetricsRegistry` without locking the breaker (converging within one poll
+/// interval).
 pub async fn metrics(State(state): State<AppState>) -> Response {
-    match state.store.gauge_counts().await {
-        Ok(gauges) => {
-            let body = state.metrics.render_prometheus(&gauges);
-            (
-                StatusCode::OK,
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    crate::metrics::PROMETHEUS_CONTENT_TYPE,
-                )],
-                body,
-            )
-                .into_response()
-        }
+    let gauges = match state.store.gauge_counts().await {
+        Ok(gauges) => Some(gauges),
         Err(err) => {
-            tracing::error!(error = %err, "failed to fetch outbox gauge counts");
-            (StatusCode::INTERNAL_SERVER_ERROR, "outbox unavailable").into_response()
+            tracing::warn!("metrics scrape: failed to query outbox gauges: {err}");
+            None
         }
-    }
+    };
+    let body = state.metrics.render_prometheus(gauges.as_ref());
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            crate::metrics::PROMETHEUS_CONTENT_TYPE,
+        )],
+        body,
+    )
+        .into_response()
 }
 
 /// Middleware enforcing admin bearer-token authentication before any

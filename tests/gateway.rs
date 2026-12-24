@@ -1455,6 +1455,7 @@ webhook_secret = "{SECRET}"
         // instead of silently masking the missing handle as "closed".
         breakers: Arc::new(HashMap::new()),
         bot_attrs: Arc::new(HashMap::new()),
+        bot_rejection_attrs: Arc::new(HashMap::new()),
         metrics: Arc::new(MetricsRegistry::new(std::iter::once("demo".to_owned()))),
         admin_token: Some(ADMIN_SECRET.to_owned()),
         max_pending: 10_000,
@@ -1807,4 +1808,276 @@ rate_limit_per_minute = 2
             "expected line `{expected}` in /metrics output:\n{body}"
         );
     }
+}
+
+#[tokio::test]
+async fn metrics_route_requires_admin_auth_on_public_listener() {
+    let (downstream, _rx) = stub_downstream().await;
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+
+[admin]
+token = "{ADMIN_SECRET}"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+    assert!(built.admin_router.is_none());
+
+    // Missing token -> 401.
+    let missing = built
+        .router
+        .clone()
+        .oneshot(admin_get("/metrics", None))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong token -> 401.
+    let wrong = built
+        .router
+        .clone()
+        .oneshot(admin_get("/metrics", Some("wrong-admin-token")))
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid token -> 200.
+    let (status, content_type, body) =
+        read_text(built.router, admin_get("/metrics", Some(ADMIN_SECRET))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(body.contains("telegateway_updates_accepted_total{bot_id=\"demo\"} 0\n"));
+}
+
+#[tokio::test]
+async fn metrics_endpoint_renders_half_open_breaker_state() {
+    let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let phase_clone = std::sync::Arc::clone(&phase);
+    let probe_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let probe_entered_clone = std::sync::Arc::clone(&probe_entered);
+    let release_probe = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_probe_clone = std::sync::Arc::clone(&release_probe);
+
+    let downstream_router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move || {
+            let phase = std::sync::Arc::clone(&phase_clone);
+            let probe_entered = std::sync::Arc::clone(&probe_entered_clone);
+            let release_probe = std::sync::Arc::clone(&release_probe_clone);
+            async move {
+                if phase.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    probe_entered.notify_one();
+                    release_probe.notified().await;
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, downstream_router).await.unwrap();
+    });
+    let downstream = format!("http://{addr}/webhook");
+
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+poll_interval_ms = 25
+
+[circuit_breaker]
+failure_threshold = 1
+cooldown_secs = 1
+max_cooldown_secs = 2
+
+[admin]
+token = "{ADMIN_SECRET}"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+
+    // Queue an update and fail once to open the circuit breaker (state = 1).
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(1, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    built.dispatchers[0].drain_once().await;
+
+    let (status, _, body) = read_text(
+        built.router.clone(),
+        admin_get("/metrics", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("telegateway_breaker_state{bot_id=\"demo\"} 1\n"),
+        "expected open breaker (1):\n{body}"
+    );
+
+    // Switch downstream to pause during the half-open probe and run the dispatcher loop.
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let run_handle = tokio::spawn(built.dispatchers[0].clone().run(shutdown_rx));
+
+    // Wait for cooldown to elapse and the half-open probe to reach downstream.
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe_entered.notified())
+        .await
+        .expect("probe should start after 1s cooldown");
+
+    let (status, _, body) = read_text(
+        built.router.clone(),
+        admin_get("/metrics", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("telegateway_breaker_state{bot_id=\"demo\"} 2\n"),
+        "expected half-open breaker (2) during probe:\n{body}"
+    );
+
+    // Release the probe to succeed -> breaker closes back to 0.
+    release_probe.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, _, body) = read_text(
+                built.router.clone(),
+                admin_get("/metrics", Some(ADMIN_SECRET)),
+            )
+            .await;
+            if body.contains("telegateway_breaker_state{bot_id=\"demo\"} 0\n") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("breaker should return to closed (0) after probe succeeds");
+
+    let _ = shutdown_tx.send(true);
+    run_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn metrics_endpoint_degrades_gracefully_when_outbox_db_is_closed() {
+    let (downstream, _rx) = stub_downstream().await;
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+
+[admin]
+token = "{ADMIN_SECRET}"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+
+    // Populate in-memory counters before closing the database.
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(1, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/webhooks/demo")
+                    .header("content-type", "application/json")
+                    .header("x-telegram-bot-api-secret-token", "wrong-secret")
+                    .body(Body::from(update(2, 1).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Close the SQLite pool so Store::gauge_counts() returns an error.
+    built.store.close().await;
+
+    let (status, content_type, body) =
+        read_text(built.router, admin_get("/metrics", Some(ADMIN_SECRET))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(
+        body.contains("telegateway_updates_accepted_total{bot_id=\"demo\"} 1\n"),
+        "in-memory accepted counter must still be served:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "telegateway_updates_rejected_total{bot_id=\"demo\",reason=\"bad_secret\"} 1\n"
+        ),
+        "in-memory rejected counter must still be served:\n{body}"
+    );
+    assert!(
+        body.contains("telegateway_breaker_state{bot_id=\"demo\"} 0\n"),
+        "in-memory breaker state must still be served:\n{body}"
+    );
+    assert!(
+        !body.contains("telegateway_outbox_pending"),
+        "DB-backed outbox_pending gauge must be omitted on DB error:\n{body}"
+    );
+    assert!(
+        !body.contains("telegateway_outbox_dead"),
+        "DB-backed outbox_dead gauge must be omitted on DB error:\n{body}"
+    );
 }

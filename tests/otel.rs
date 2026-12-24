@@ -70,7 +70,12 @@ fn otel_init_without_config_is_noop() {
     m.updates_duplicate.add(1, &attrs);
     m.updates_shed.add(1, &attrs);
     m.updates_rejected
-        .add(1, &otel::unknown_bot_rejection_attrs());
+        .add(1, otel::unknown_bot_rejection_attrs());
+    let precomputed = otel::BotRejectionAttrs::new("demo");
+    m.updates_rejected.add(
+        1,
+        precomputed.for_reason(telegateway::metrics::RejectionReason::BadSecret),
+    );
     m.updates_rejected
         .add(1, &otel::bot_rejection_attrs("demo", "bad_secret"));
     m.delivery_latency_ms.record(12.5, &attrs);

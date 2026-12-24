@@ -41,7 +41,7 @@ pub async fn webhook_handler(
         None => {
             crate::otel::metrics()
                 .updates_rejected
-                .add(1, &crate::otel::unknown_bot_rejection_attrs());
+                .add(1, crate::otel::unknown_bot_rejection_attrs());
             state.metrics.inc_rejected_unknown_bot();
             tracing::warn!("unknown bot");
             return (StatusCode::NOT_FOUND, "unknown bot").into_response();
@@ -51,13 +51,7 @@ pub async fn webhook_handler(
     tracing::Span::current().record("bot_id", bot.id.as_str());
 
     if !secret_ok(&headers, &bot.webhook_secret) {
-        crate::otel::metrics().updates_rejected.add(
-            1,
-            &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::BadSecret.as_str()),
-        );
-        state
-            .metrics
-            .inc_rejected(&bot.id, RejectionReason::BadSecret);
+        record_bot_rejection(&state, &bot.id, RejectionReason::BadSecret);
         tracing::warn!(bot_id = %bot.id, "rejected: bad webhook secret");
         return (StatusCode::UNAUTHORIZED, "bad webhook secret").into_response();
     }
@@ -65,13 +59,7 @@ pub async fn webhook_handler(
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
-            crate::otel::metrics().updates_rejected.add(
-                1,
-                &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::InvalidUtf8.as_str()),
-            );
-            state
-                .metrics
-                .inc_rejected(&bot.id, RejectionReason::InvalidUtf8);
+            record_bot_rejection(&state, &bot.id, RejectionReason::InvalidUtf8);
             tracing::warn!(bot_id = %bot.id, "rejected: invalid utf-8 payload");
             return (StatusCode::BAD_REQUEST, "invalid utf-8 payload").into_response();
         }
@@ -80,13 +68,7 @@ pub async fn webhook_handler(
     let envelope = match telegram::envelope_from_str(body_str) {
         Ok(envelope) => envelope,
         Err(err) => {
-            crate::otel::metrics().updates_rejected.add(
-                1,
-                &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::BadEnvelope.as_str()),
-            );
-            state
-                .metrics
-                .inc_rejected(&bot.id, RejectionReason::BadEnvelope);
+            record_bot_rejection(&state, &bot.id, RejectionReason::BadEnvelope);
             tracing::warn!(bot_id = %bot.id, error = %err, "rejected: bad update envelope");
             return (StatusCode::BAD_REQUEST, "bad update envelope").into_response();
         }
@@ -240,6 +222,15 @@ pub async fn webhook_handler(
         notify.notify_one();
     }
     (StatusCode::OK, "ok").into_response()
+}
+
+/// Record a validation rejection on a configured bot using precomputed
+/// OpenTelemetry attributes (zero per-request heap allocation).
+fn record_bot_rejection(state: &AppState, bot_id: &str, reason: RejectionReason) {
+    if let Some(attrs) = state.bot_rejection_attrs(bot_id, reason) {
+        crate::otel::metrics().updates_rejected.add(1, attrs);
+    }
+    state.metrics.inc_rejected(bot_id, reason);
 }
 
 /// Constant-time comparison so the secret cannot be probed byte-by-byte

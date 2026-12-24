@@ -26,10 +26,11 @@ use opentelemetry_sdk::{
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::config::OtelConfig;
+use crate::{config::OtelConfig, metrics::RejectionReason};
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static UNKNOWN_BOT_REJECTION_ATTRS: OnceLock<[KeyValue; 1]> = OnceLock::new();
 
 /// All metric instruments. Created from the SDK meter when `[otel]` is
 /// configured, otherwise from the global no-op meter.
@@ -51,7 +52,8 @@ pub struct Metrics {
     pub updates_duplicate: Counter<u64>,
     /// Updates shed with HTTP 503 due to queue cap or outbox error.
     pub updates_shed: Counter<u64>,
-    /// Inbound webhook requests rejected with HTTP 4xx.
+    /// Inbound webhook requests rejected by ingress validation (unknown bot,
+    /// bad secret, invalid UTF-8, or malformed update).
     pub updates_rejected: Counter<u64>,
     /// Downstream delivery latency, in milliseconds.
     pub delivery_latency_ms: Histogram<f64>,
@@ -100,7 +102,9 @@ impl Metrics {
                 .build(),
             updates_rejected: meter
                 .u64_counter("telegateway.updates.rejected")
-                .with_description("Inbound webhook requests rejected with HTTP 4xx")
+                .with_description(
+                    "Inbound webhook requests rejected by ingress validation (unknown bot, bad secret, invalid UTF-8, or malformed update)",
+                )
                 .build(),
             delivery_latency_ms: meter
                 .f64_histogram("telegateway.delivery.latency")
@@ -138,19 +142,62 @@ pub fn bot_attrs(bot_id: &str) -> [KeyValue; 1] {
     [KeyValue::new("bot_id", bot_id.to_owned())]
 }
 
-/// Attributes for an HTTP 404 rejection targeting an unconfigured bot id.
-/// Omits `bot_id` intentionally so untrusted path parameters cannot cause
-/// unbounded metric cardinality.
-pub fn unknown_bot_rejection_attrs() -> [KeyValue; 1] {
-    [KeyValue::new("reason", "unknown_bot")]
+/// Static precomputed attributes for an HTTP 404 rejection targeting an
+/// unconfigured bot id. Omits `bot_id` intentionally so untrusted path
+/// parameters cannot cause unbounded metric cardinality.
+pub fn unknown_bot_rejection_attrs() -> &'static [KeyValue; 1] {
+    UNKNOWN_BOT_REJECTION_ATTRS.get_or_init(|| {
+        [KeyValue::new(
+            "reason",
+            RejectionReason::UnknownBot.as_str(),
+        )]
+    })
 }
 
-/// Attributes for an HTTP 4xx rejection on a configured bot.
+/// Attributes for a webhook validation rejection on a configured bot.
+///
+/// Prefer [`BotRejectionAttrs`] precomputed at startup on request hot paths
+/// to avoid per-request heap allocations.
 pub fn bot_rejection_attrs(bot_id: &str, reason: &'static str) -> [KeyValue; 2] {
     [
         KeyValue::new("bot_id", bot_id.to_owned()),
         KeyValue::new("reason", reason),
     ]
+}
+
+/// Precomputed OpenTelemetry rejection attribute arrays for a configured bot,
+/// eliminating per-request heap allocations on unauthenticated rejection paths.
+#[derive(Debug, Clone)]
+pub struct BotRejectionAttrs {
+    /// Attributes for [`RejectionReason::BadSecret`].
+    pub bad_secret: [KeyValue; 2],
+    /// Attributes for [`RejectionReason::InvalidUtf8`].
+    pub invalid_utf8: [KeyValue; 2],
+    /// Attributes for [`RejectionReason::BadEnvelope`].
+    pub bad_envelope: [KeyValue; 2],
+}
+
+impl BotRejectionAttrs {
+    /// Precompute all per-bot rejection attribute arrays for `bot_id`.
+    pub fn new(bot_id: &str) -> Self {
+        Self {
+            bad_secret: bot_rejection_attrs(bot_id, RejectionReason::BadSecret.as_str()),
+            invalid_utf8: bot_rejection_attrs(bot_id, RejectionReason::InvalidUtf8.as_str()),
+            bad_envelope: bot_rejection_attrs(bot_id, RejectionReason::BadEnvelope.as_str()),
+        }
+    }
+
+    /// Return the precomputed attribute slice for a rejection reason without
+    /// allocating. [`RejectionReason::UnknownBot`] returns the static unlabeled
+    /// `unknown_bot` attributes.
+    pub fn for_reason(&self, reason: RejectionReason) -> &[KeyValue] {
+        match reason {
+            RejectionReason::UnknownBot => unknown_bot_rejection_attrs(),
+            RejectionReason::BadSecret => &self.bad_secret,
+            RejectionReason::InvalidUtf8 => &self.invalid_utf8,
+            RejectionReason::BadEnvelope => &self.bad_envelope,
+        }
+    }
 }
 
 type OtelTracingLayer = tracing_opentelemetry::OpenTelemetryLayer<

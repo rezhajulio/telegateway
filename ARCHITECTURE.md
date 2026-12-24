@@ -206,17 +206,18 @@ Bots without a token are skipped.
   OTLP/HTTP to a collector. Spans cover ingress, delivery, breaker probes,
   replays, and webhook registration; metrics are per-bot counters (accepted,
   delivered, failed, dead-lettered, replayed, rate-limited, duplicate, shed,
-  and 4xx rejected by `reason`), delivery latency, pending and dead-lettered
-  outbox depth (refreshed together in a single SQLite query via
-  `Store::gauge_counts`), and breaker state (0 closed / 1 open / 2 half-open).
-  To prevent cardinality explosions, HTTP 404 rejections for unconfigured bots
-  record only `reason="unknown_bot"` and never attach the untrusted `bot_id`
-  path parameter.
+  and webhook ingress validation rejections by `reason`), delivery latency,
+  pending and dead-lettered outbox depth (refreshed together in a single SQLite
+  query via `Store::gauge_counts`), and breaker state (0 closed / 1 open / 2
+  half-open). To prevent cardinality explosions, HTTP 404 rejections for
+  unconfigured bots record only `reason="unknown_bot"` and never attach the
+  untrusted `bot_id` path parameter.
 - Prometheus scrape endpoint (optional, via `[admin] metrics = true`): mounts
   `GET /metrics` on the admin router (guarded by `require_admin_auth` and
   isolated on `admin.listen` when configured), backed by a zero-dependency
-  lock-free `MetricsRegistry` plus live SQLite `Store::gauge_counts()` reads.
-  Works independently of `[otel]`.
+  lock-free `MetricsRegistry` plus live SQLite `Store::gauge_counts()` reads
+  (degrading gracefully to in-memory counters and breaker state if SQLite is
+  unavailable). Works independently of `[otel]`.
 - Downstream requests carry W3C `traceparent` headers. Export is batched and
   async — a dead collector only drops telemetry, never requests. Outbox gauges
   report 0 for idle bots. SIGTERM / SIGINT trigger graceful shutdown with

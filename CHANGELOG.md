@@ -50,8 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `metrics: bool` (defaults to `false` in TOML); library callers
   constructing `AdminConfig` literally must supply them.
 - **Breaking:** `AppState` added public fields `breakers` (plus
-  `AppState::breaker(&self, id)` helper) and `metrics: Arc<MetricsRegistry>`;
-  library callers constructing `AppState` literally must supply them.
+  `AppState::breaker(&self, id)` helper), `metrics: Arc<MetricsRegistry>`, and
+  `bot_rejection_attrs: Arc<HashMap<String, BotRejectionAttrs>>`; library
+  callers constructing `AppState` literally must supply them.
 - **Breaking:** `routes::admin::ListQuery` added a public `before_id: Option<i64>`
   field and `#[serde(deny_unknown_fields)]` so unknown query parameters on
   `GET /outbox` return `400 Bad Request` instead of being silently ignored;

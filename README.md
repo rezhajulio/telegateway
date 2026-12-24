@@ -170,18 +170,21 @@ endpoint = "http://localhost:4318"
 Spans cover webhook ingress, outbox deliveries, breaker probes, replays,
 and Telegram registrations, with `bot_id` and `update_id` as attributes.
 Metrics include per-bot counters (accepted, delivered, failed,
-dead-lettered, replayed, rate-limited, duplicate, shed, and 4xx rejected by
-reason), delivery latency, pending and dead-lettered outbox depth, and
-breaker state. Outbound requests carry W3C `traceparent` headers so your
-bots can continue the trace. Without `[otel]`, nothing leaves the process
-and every OTel instrument is a no-op. A dead collector only drops telemetry —
-it never breaks the gateway.
+dead-lettered, replayed, rate-limited, duplicate, shed, and webhook
+ingress validation rejections by reason: unknown bot, bad secret, invalid
+UTF-8, or malformed update), delivery latency, pending and dead-lettered
+outbox depth, and breaker state. Outbound requests carry W3C `traceparent`
+headers so your bots can continue the trace. Without `[otel]`, nothing
+leaves the process and every OTel instrument is a no-op. A dead collector
+only drops telemetry — it never breaks the gateway.
 
 For pull-based scraping without running an OTel collector, set
 `metrics = true` under `[admin]` to expose `GET /metrics` in Prometheus text
 format (guarded by the admin bearer token and isolated on `admin.listen`
-when set). See [docs/API.md](docs/API.md#prometheus-metrics) for the full
-metric list and sample output.
+when set). Prometheus counters are tracked in memory and reset on process
+restart, and delivery latency histograms are exported via `[otel]` rather
+than `/metrics`. See [docs/API.md](docs/API.md#prometheus-metrics) for the
+full metric list and sample output.
 
 ### TLS
 

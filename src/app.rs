@@ -120,6 +120,11 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .iter()
         .map(|b| (b.id.clone(), crate::otel::bot_attrs(&b.id)))
         .collect();
+    let bot_rejection_attrs: HashMap<String, _> = config
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), crate::otel::BotRejectionAttrs::new(&b.id)))
+        .collect();
     let bots: HashMap<String, _> = config.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
     let state = AppState {
         policy: policy.clone(),
@@ -129,6 +134,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         notifies: Arc::new(notifies),
         breakers: Arc::new(breakers),
         bot_attrs: Arc::new(bot_attrs),
+        bot_rejection_attrs: Arc::new(bot_rejection_attrs),
         metrics,
         admin_token: config.admin.map(|a| a.token),
         max_pending: config.outbox.max_pending,

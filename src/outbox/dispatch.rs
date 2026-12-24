@@ -5,7 +5,10 @@
 //! stops delivery attempts entirely while the downstream is known down.
 //! A separate janitor prunes old delivered and dead rows, and a sweeper
 //! requeues stale in-flight rows so one stuck claim cannot block its chat.
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Notify;
@@ -13,6 +16,14 @@ use tokio::sync::Notify;
 use crate::{config::BotConfig, metrics::MetricsRegistry};
 
 use super::{BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis};
+
+fn decision_gauge_state(decision: &Decision) -> u8 {
+    match decision {
+        Decision::Allow => 0,
+        Decision::Deny { .. } => 1,
+        Decision::Probe => 2,
+    }
+}
 
 /// Minimum rows one drain pass claims at most; scales up with concurrency.
 const MIN_CLAIM_LIMIT: i64 = 32;
@@ -139,7 +150,8 @@ struct DispatcherInner {
     http: reqwest::Client,
     bot: BotConfig,
     bot_attrs: [opentelemetry::KeyValue; 1],
-    metrics: Option<Arc<MetricsRegistry>>,
+    metrics: OnceLock<Arc<MetricsRegistry>>,
+    last_breaker_state: AtomicU8,
     max_attempts: u32,
     poll_interval: Duration,
     notify: Arc<Notify>,
@@ -159,13 +171,18 @@ impl Dispatcher {
         breaker: CircuitBreaker,
     ) -> Self {
         let bot_attrs = crate::otel::bot_attrs(&bot.id);
+        let initial_state = decision_gauge_state(&breaker.decide(Instant::now()));
+        crate::otel::metrics()
+            .breaker_state
+            .record(i64::from(initial_state), &bot_attrs);
         Self {
             inner: Arc::new(DispatcherInner {
                 store,
                 http,
                 bot,
                 bot_attrs,
-                metrics: None,
+                metrics: OnceLock::new(),
+                last_breaker_state: AtomicU8::new(initial_state),
                 max_attempts,
                 poll_interval: poll_interval.max(Duration::from_millis(1)),
                 notify,
@@ -197,11 +214,21 @@ impl Dispatcher {
     }
 
     /// Attach an in-process metrics registry for Prometheus scraping.
-    pub fn with_metrics_registry(mut self, registry: Arc<MetricsRegistry>) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("Dispatcher::with_metrics_registry called before sharing")
-            .metrics = Some(registry);
+    ///
+    /// Sets the registry once; subsequent calls are ignored so this method
+    /// never panics even if internal handles were already cloned.
+    pub fn with_metrics_registry(self, registry: Arc<MetricsRegistry>) -> Self {
+        if self.inner.metrics.set(registry).is_ok() {
+            self.inner.refresh_breaker_gauge();
+        }
         self
+    }
+
+    /// Synchronize the current circuit breaker state into the attached
+    /// [`MetricsRegistry`] (if any) and the OpenTelemetry gauge (recording to
+    /// OpenTelemetry only when the state changed since the last observation).
+    pub fn refresh_breaker_gauge(&self) {
+        self.inner.refresh_breaker_gauge();
     }
 
     fn claim_limit(&self) -> i64 {
@@ -232,7 +259,9 @@ impl Dispatcher {
         let mut done = 0;
         let claim_limit = self.claim_limit();
         loop {
-            if *shutdown.borrow() || !matches!(self.decide(), Decision::Allow) {
+            let decision = self.decide();
+            self.inner.sync_breaker_gauge(&decision);
+            if *shutdown.borrow() || !matches!(decision, Decision::Allow) {
                 break;
             }
             let rows = match self
@@ -360,7 +389,9 @@ impl Dispatcher {
             if *shutdown.borrow() {
                 break;
             }
-            match self.decide() {
+            let decision = self.decide();
+            self.inner.sync_breaker_gauge(&decision);
+            match decision {
                 Decision::Allow => {
                     self.drain_once_with_shutdown(&shutdown).await;
                     if *shutdown.borrow() {
@@ -406,30 +437,63 @@ impl DispatcherInner {
     }
 
     fn decide(&self) -> Decision {
-        let decision = self.lock_breaker().decide(Instant::now());
-        let gauge_value = match decision {
-            Decision::Allow => 0,
-            Decision::Deny { .. } => 1,
-            Decision::Probe => 2,
-        };
-        if let Some(registry) = &self.metrics
-            && registry.set_breaker_state(&self.bot.id, gauge_value) != Some(gauge_value)
-        {
-            crate::otel::metrics()
-                .breaker_state
-                .record(gauge_value, &self.bot_attrs);
-        }
-        decision
+        self.lock_breaker().decide(Instant::now())
     }
 
-    fn record_breaker_state(&self) {
-        let value = self.lock_breaker().gauge_value(Instant::now());
-        if let Some(registry) = &self.metrics {
-            registry.set_breaker_state(&self.bot.id, value);
+    fn sync_breaker_state(&self, state: u8) -> Option<u8> {
+        if let Some(registry) = self.metrics.get() {
+            registry.set_breaker_state(&self.bot.id, state);
         }
-        crate::otel::metrics()
-            .breaker_state
-            .record(value, &self.bot_attrs);
+        (self.last_breaker_state.swap(state, Ordering::Relaxed) != state).then_some(state)
+    }
+
+    fn sync_breaker_gauge(&self, decision: &Decision) {
+        if let Some(state) = self.sync_breaker_state(decision_gauge_state(decision)) {
+            crate::otel::metrics()
+                .breaker_state
+                .record(i64::from(state), &self.bot_attrs);
+        }
+    }
+
+    fn refresh_breaker_gauge(&self) {
+        let otel_update = {
+            let breaker = self.lock_breaker();
+            let state = decision_gauge_state(&breaker.decide(Instant::now()));
+            self.sync_breaker_state(state)
+        };
+        if let Some(state) = otel_update {
+            crate::otel::metrics()
+                .breaker_state
+                .record(i64::from(state), &self.bot_attrs);
+        }
+    }
+
+    fn record_breaker_success(&self) {
+        let otel_update = {
+            let mut breaker = self.lock_breaker();
+            breaker.on_success();
+            let state = decision_gauge_state(&breaker.decide(Instant::now()));
+            self.sync_breaker_state(state)
+        };
+        if let Some(state) = otel_update {
+            crate::otel::metrics()
+                .breaker_state
+                .record(i64::from(state), &self.bot_attrs);
+        }
+    }
+
+    fn record_breaker_failure(&self, now: Instant) {
+        let otel_update = {
+            let mut breaker = self.lock_breaker();
+            breaker.on_failure(now);
+            let state = decision_gauge_state(&breaker.decide(now));
+            self.sync_breaker_state(state)
+        };
+        if let Some(state) = otel_update {
+            crate::otel::metrics()
+                .breaker_state
+                .record(i64::from(state), &self.bot_attrs);
+        }
     }
 
     /// Deliver a single chat's rows in order, requeueing remaining rows if
@@ -508,10 +572,9 @@ impl DispatcherInner {
     ) {
         let err_str = error.to_string();
         let metrics = crate::otel::metrics();
-        self.lock_breaker().on_failure(Instant::now());
-        self.record_breaker_state();
+        self.record_breaker_failure(Instant::now());
         metrics.updates_failed.add(1, &self.bot_attrs);
-        if let Some(registry) = &self.metrics {
+        if let Some(registry) = self.metrics.get() {
             registry.inc_failed(&self.bot.id);
         }
         let min_delay = match error {
@@ -540,7 +603,7 @@ impl DispatcherInner {
             ),
             Ok(None) => {
                 metrics.updates_dead_lettered.add(1, &self.bot_attrs);
-                if let Some(registry) = &self.metrics {
+                if let Some(registry) = self.metrics.get() {
                     registry.inc_dead_lettered(&self.bot.id);
                 }
                 tracing::warn!(
@@ -570,10 +633,9 @@ impl DispatcherInner {
         let metrics = crate::otel::metrics();
         match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
             Ok(_) => {
-                self.lock_breaker().on_success();
-                self.record_breaker_state();
+                self.record_breaker_success();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
-                if let Some(registry) = &self.metrics {
+                if let Some(registry) = self.metrics.get() {
                     registry.inc_delivered(&self.bot.id);
                 }
                 metrics
@@ -593,7 +655,7 @@ impl DispatcherInner {
                     let err_str = error.to_string();
                     metrics.updates_failed.add(1, &self.bot_attrs);
                     metrics.updates_dead_lettered.add(1, &self.bot_attrs);
-                    if let Some(registry) = &self.metrics {
+                    if let Some(registry) = self.metrics.get() {
                         registry.inc_failed(&self.bot.id);
                         registry.inc_dead_lettered(&self.bot.id);
                     }
@@ -621,6 +683,7 @@ impl DispatcherInner {
     }
 
     async fn probe(&self) -> bool {
+        self.refresh_breaker_gauge();
         let mut rows = match self.store.claim_due(&self.bot.id, 1).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -664,10 +727,9 @@ impl DispatcherInner {
         let metrics = crate::otel::metrics();
         match deliver_payload(&self.http, &self.bot, row.update_id, &row.payload).await {
             Ok(_) => {
-                self.lock_breaker().on_success();
-                self.record_breaker_state();
+                self.record_breaker_success();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
-                if let Some(registry) = &self.metrics {
+                if let Some(registry) = self.metrics.get() {
                     registry.inc_delivered(&self.bot.id);
                 }
                 metrics
@@ -702,8 +764,7 @@ impl DispatcherInner {
                     // is not wedged, while preserving backoff on remaining
                     // rows if normal deliveries are still failing.
                     let err_str = error.to_string();
-                    self.lock_breaker().on_success();
-                    self.record_breaker_state();
+                    self.record_breaker_success();
                     if let Err(e) = self.store.requeue(&[row.id]).await {
                         tracing::error!(
                             bot_id = %self.bot.id,
@@ -889,5 +950,108 @@ mod tests {
     fn rejects_garbage() {
         assert_eq!(parse_retry_after("soon"), None);
         assert_eq!(parse_retry_after(""), None);
+    }
+
+    async fn test_dispatcher(cooldown: Duration) -> (tempfile::TempDir, super::Dispatcher) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("outbox.db");
+        let store = super::Store::open(db.to_str().unwrap())
+            .await
+            .expect("open store");
+        let bot = super::BotConfig {
+            id: "demo".to_owned(),
+            bot_token: None,
+            downstream_url: "http://127.0.0.1:9/webhook".to_owned(),
+            webhook_secret: "secret".to_owned(),
+            rate_limit_per_minute: 30,
+            allowed_updates: None,
+        };
+        let breaker = super::CircuitBreaker::new("demo".to_owned(), 1, cooldown, cooldown * 2);
+        let dispatcher = super::Dispatcher::new(
+            store,
+            reqwest::Client::new(),
+            bot,
+            5,
+            Duration::from_millis(50),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            breaker,
+        );
+        (tmp, dispatcher)
+    }
+
+    #[tokio::test]
+    async fn with_metrics_registry_never_panics_when_shared_or_called_twice() {
+        let (_tmp, dispatcher) = test_dispatcher(Duration::from_secs(60)).await;
+        // Simulate an already-shared inner Arc (previously caused Arc::get_mut().expect() panic).
+        let _extra_ref = std::sync::Arc::clone(&dispatcher.inner);
+        let reg1 = std::sync::Arc::new(super::MetricsRegistry::new(["demo".to_owned()]));
+        let reg2 = std::sync::Arc::new(super::MetricsRegistry::new(["demo".to_owned()]));
+
+        let dispatcher = dispatcher
+            .with_metrics_registry(std::sync::Arc::clone(&reg1))
+            .with_metrics_registry(reg2);
+        assert!(std::sync::Arc::ptr_eq(
+            dispatcher.inner.metrics.get().expect("first registry set"),
+            &reg1
+        ));
+    }
+
+    #[tokio::test]
+    async fn decide_is_pure_and_tracks_otel_breaker_state_without_metrics_registry() {
+        let (_tmp, dispatcher) = test_dispatcher(Duration::from_millis(20)).await;
+
+        // Starts closed (0) without any MetricsRegistry attached.
+        assert_eq!(
+            dispatcher
+                .inner
+                .last_breaker_state
+                .load(super::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(dispatcher.decide(), super::Decision::Allow);
+
+        // Failure transitions to open (1).
+        dispatcher
+            .inner
+            .record_breaker_failure(super::Instant::now());
+        assert_eq!(
+            dispatcher
+                .inner
+                .last_breaker_state
+                .load(super::Ordering::Relaxed),
+            1
+        );
+
+        // Wait for cooldown to elapse -> decide() returns Probe without mutating gauge state.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(dispatcher.decide(), super::Decision::Probe);
+        assert_eq!(
+            dispatcher
+                .inner
+                .last_breaker_state
+                .load(super::Ordering::Relaxed),
+            1,
+            "decide() must be side-effect free"
+        );
+
+        // Explicit refresh syncs half-open (2) independently of MetricsRegistry.
+        dispatcher.refresh_breaker_gauge();
+        assert_eq!(
+            dispatcher
+                .inner
+                .last_breaker_state
+                .load(super::Ordering::Relaxed),
+            2
+        );
+
+        // Success closes breaker back to 0.
+        dispatcher.inner.record_breaker_success();
+        assert_eq!(
+            dispatcher
+                .inner
+                .last_breaker_state
+                .load(super::Ordering::Relaxed),
+            0
+        );
     }
 }

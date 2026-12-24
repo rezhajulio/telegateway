@@ -11,12 +11,13 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use crate::outbox::OutboxGaugeCounts;
 
-/// Reason an inbound webhook request was rejected with HTTP 4xx.
+/// Reason an inbound webhook request was rejected during ingress validation
+/// (unknown bot, bad secret, invalid UTF-8, or malformed update envelope).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RejectionReason {
     /// Request targeted an unconfigured bot id (HTTP 404).
@@ -57,7 +58,7 @@ struct BotCounters {
     rejected_bad_secret: AtomicU64,
     rejected_invalid_utf8: AtomicU64,
     rejected_bad_envelope: AtomicU64,
-    breaker_state: AtomicI64,
+    breaker_state: AtomicU8,
 }
 
 /// In-process atomic metrics registry shared across webhook, admin, and
@@ -155,36 +156,42 @@ impl MetricsRegistry {
     /// rejection reason. Calling with [`RejectionReason::UnknownBot`] routes to
     /// the unlabeled `unknown_bot` counter so untrusted IDs are never stored.
     pub fn inc_rejected(&self, bot_id: &str, reason: RejectionReason) {
-        if reason == RejectionReason::UnknownBot {
-            self.inc_rejected_unknown_bot();
-            return;
-        }
-        if let Some(c) = self.bots.get(bot_id) {
-            let counter = match reason {
-                RejectionReason::BadSecret => &c.rejected_bad_secret,
-                RejectionReason::InvalidUtf8 => &c.rejected_invalid_utf8,
-                RejectionReason::BadEnvelope => &c.rejected_bad_envelope,
-                RejectionReason::UnknownBot => unreachable!(),
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
+        match reason {
+            RejectionReason::UnknownBot => self.inc_rejected_unknown_bot(),
+            RejectionReason::BadSecret => {
+                if let Some(c) = self.bots.get(bot_id) {
+                    c.rejected_bad_secret.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            RejectionReason::InvalidUtf8 => {
+                if let Some(c) = self.bots.get(bot_id) {
+                    c.rejected_invalid_utf8.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            RejectionReason::BadEnvelope => {
+                if let Some(c) = self.bots.get(bot_id) {
+                    c.rejected_bad_envelope.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
-    /// Update `telegateway_breaker_state` for a configured bot (`0` closed,
-    /// `1` open, `2` half-open) and return the previous value if the bot is
-    /// registered.
-    pub fn set_breaker_state(&self, bot_id: &str, state: i64) -> Option<i64> {
+    /// Atomically update `telegateway_breaker_state` for a configured bot (`0`
+    /// closed, `1` open, `2` half-open) and return the previous value if the
+    /// bot is registered.
+    pub fn set_breaker_state(&self, bot_id: &str, state: u8) -> Option<u8> {
         let c = self.bots.get(bot_id)?;
-        let prev = c.breaker_state.load(Ordering::Relaxed);
-        if prev != state {
-            c.breaker_state.store(state, Ordering::Relaxed);
-        }
-        Some(prev)
+        Some(c.breaker_state.swap(state, Ordering::Relaxed))
     }
 
-    /// Render all registered counters, live breaker states, and SQLite outbox
-    /// gauges in Prometheus text exposition format (version 0.0.4).
-    pub fn render_prometheus(&self, gauges: &OutboxGaugeCounts) -> String {
+    /// Render all registered counters, last recorded circuit breaker state per
+    /// bot, and optional SQLite outbox gauges in Prometheus text exposition
+    /// format (version 0.0.4).
+    ///
+    /// Passing `None` for `gauges` omits the two SQLite-backed gauge families
+    /// (`telegateway_outbox_pending` and `telegateway_outbox_dead`) rather than
+    /// reporting synthetic zeros when the outbox database is unavailable.
+    pub fn render_prometheus(&self, gauges: Option<&OutboxGaugeCounts>) -> String {
         let mut out = String::with_capacity(2048);
 
         self.write_bot_counter(
@@ -238,7 +245,7 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
-            "# HELP telegateway_updates_rejected_total Inbound webhook requests rejected with HTTP 4xx."
+            "# HELP telegateway_updates_rejected_total Inbound webhook requests rejected by ingress validation (unknown bot, bad secret, invalid UTF-8, or malformed update)."
         );
         let _ = writeln!(out, "# TYPE telegateway_updates_rejected_total counter");
         for bot_id in &self.bot_ids {
@@ -281,32 +288,34 @@ impl MetricsRegistry {
             );
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP telegateway_outbox_pending Pending outbox rows per bot."
-        );
-        let _ = writeln!(out, "# TYPE telegateway_outbox_pending gauge");
-        for bot_id in &self.bot_ids {
-            let escaped = escape_label_value(bot_id);
-            let pending = gauges.pending.get(bot_id).copied().unwrap_or(0);
+        if let Some(gauges) = gauges {
             let _ = writeln!(
                 out,
-                "telegateway_outbox_pending{{bot_id=\"{escaped}\"}} {pending}"
+                "# HELP telegateway_outbox_pending Pending outbox rows per bot."
             );
-        }
+            let _ = writeln!(out, "# TYPE telegateway_outbox_pending gauge");
+            for bot_id in &self.bot_ids {
+                let escaped = escape_label_value(bot_id);
+                let pending = gauges.pending.get(bot_id).copied().unwrap_or(0);
+                let _ = writeln!(
+                    out,
+                    "telegateway_outbox_pending{{bot_id=\"{escaped}\"}} {pending}"
+                );
+            }
 
-        let _ = writeln!(
-            out,
-            "# HELP telegateway_outbox_dead Dead-lettered outbox rows per bot."
-        );
-        let _ = writeln!(out, "# TYPE telegateway_outbox_dead gauge");
-        for bot_id in &self.bot_ids {
-            let escaped = escape_label_value(bot_id);
-            let dead = gauges.dead.get(bot_id).copied().unwrap_or(0);
             let _ = writeln!(
                 out,
-                "telegateway_outbox_dead{{bot_id=\"{escaped}\"}} {dead}"
+                "# HELP telegateway_outbox_dead Dead-lettered outbox rows per bot."
             );
+            let _ = writeln!(out, "# TYPE telegateway_outbox_dead gauge");
+            for bot_id in &self.bot_ids {
+                let escaped = escape_label_value(bot_id);
+                let dead = gauges.dead.get(bot_id).copied().unwrap_or(0);
+                let _ = writeln!(
+                    out,
+                    "telegateway_outbox_dead{{bot_id=\"{escaped}\"}} {dead}"
+                );
+            }
         }
 
         out
@@ -378,7 +387,7 @@ mod tests {
         gauges.pending.insert("zeta".to_owned(), 4);
         gauges.dead.insert("alpha".to_owned(), 2);
 
-        let rendered = reg.render_prometheus(&gauges);
+        let rendered = reg.render_prometheus(Some(&gauges));
 
         // HELP and TYPE headers present for every family.
         for (name, kind) in [
@@ -457,11 +466,50 @@ mod tests {
     fn renders_escaped_label_values_for_unusual_bot_ids() {
         let reg = MetricsRegistry::new(["bot\"a\\b\nc".to_owned()]);
         reg.inc_accepted("bot\"a\\b\nc");
-        let rendered = reg.render_prometheus(&OutboxGaugeCounts::default());
+        let rendered = reg.render_prometheus(Some(&OutboxGaugeCounts::default()));
         assert!(
             rendered
                 .contains("telegateway_updates_accepted_total{bot_id=\"bot\\\"a\\\\b\\nc\"} 1\n"),
             "rendered output:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn set_breaker_state_swaps_atomically_and_renders_half_open() {
+        let reg = MetricsRegistry::new(["demo".to_owned()]);
+        assert_eq!(reg.set_breaker_state("unknown", 1), None);
+        assert_eq!(reg.set_breaker_state("demo", 1), Some(0));
+        assert_eq!(reg.set_breaker_state("demo", 2), Some(1));
+
+        let rendered = reg.render_prometheus(Some(&OutboxGaugeCounts::default()));
+        assert!(
+            rendered.contains("telegateway_breaker_state{bot_id=\"demo\"} 2\n"),
+            "expected half-open breaker state (2):\n{rendered}"
+        );
+
+        assert_eq!(reg.set_breaker_state("demo", 0), Some(2));
+    }
+
+    #[test]
+    fn render_prometheus_with_none_gauges_omits_outbox_families() {
+        let reg = MetricsRegistry::new(["demo".to_owned()]);
+        reg.inc_accepted("demo");
+        reg.inc_rejected("demo", RejectionReason::BadSecret);
+        reg.set_breaker_state("demo", 2);
+
+        let rendered = reg.render_prometheus(None);
+        assert!(rendered.contains("telegateway_updates_accepted_total{bot_id=\"demo\"} 1\n"));
+        assert!(rendered.contains(
+            "telegateway_updates_rejected_total{bot_id=\"demo\",reason=\"bad_secret\"} 1\n"
+        ));
+        assert!(rendered.contains("telegateway_breaker_state{bot_id=\"demo\"} 2\n"));
+        assert!(
+            !rendered.contains("telegateway_outbox_pending"),
+            "outbox_pending family must be omitted when gauges are None:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("telegateway_outbox_dead"),
+            "outbox_dead family must be omitted when gauges are None:\n{rendered}"
         );
     }
 }
