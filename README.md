@@ -189,6 +189,18 @@ listen = "127.0.0.1:9090"
 tls = false # plain HTTP on admin.listen even when [tls] is enabled
 ```
 
+Or with a dedicated certificate and key for `admin.listen`:
+
+```toml
+[admin]
+token = "change-me-to-a-long-random-value-at-least-32-chars"
+listen = "127.0.0.1:9090"
+
+[admin.tls]
+cert_path = "/etc/telegateway/admin-fullchain.pem"
+key_path = "/etc/telegateway/admin-privkey.pem"
+```
+
 Certificate issuance and renewal stay your job (certbot, Caddy, your CA);
 send `SIGHUP` to reload all configured TLS certificates (both `[tls]` and any
 custom `[admin.tls]`) without dropping connections.

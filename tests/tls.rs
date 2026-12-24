@@ -51,24 +51,49 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-struct ChildGuard(std::process::Child);
+/// Ask the OS for two distinct free ports while holding both listeners open so
+/// the kernel cannot hand out the same ephemeral port twice.
+fn free_port_pair() -> (u16, u16) {
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let port_b = listener_b.local_addr().unwrap().port();
+    assert_ne!(port_a, port_b);
+    (port_a, port_b)
+}
+
+struct ChildGuard {
+    child: std::process::Child,
+    log_path: std::path::PathBuf,
+}
+
+impl ChildGuard {
+    fn read_logs(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn spawn_gateway(config_path: &std::path::Path) -> ChildGuard {
+    let log_path = config_path.with_extension("log");
+    let log_file = std::fs::File::create(&log_path).expect("failed to create gateway log");
+    let stderr_file = log_file
+        .try_clone()
+        .expect("failed to clone gateway log handle");
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_telegateway"))
         .arg("--config")
         .arg(config_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .expect("failed to spawn telegateway binary");
-    ChildGuard(child)
+    ChildGuard { child, log_path }
 }
 
 fn client_trusting_only(ca_cert_pem: &str) -> reqwest::Client {
@@ -82,8 +107,11 @@ fn client_trusting_only(ca_cert_pem: &str) -> reqwest::Client {
 async fn wait_until_ready(child: &mut ChildGuard, client: &reqwest::Client, url: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("telegateway exited prematurely with status {status}");
+        if let Some(status) = child.child.try_wait().unwrap() {
+            panic!(
+                "telegateway exited prematurely with status {status}\nlogs:\n{}",
+                child.read_logs()
+            );
         }
         let err = match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => return,
@@ -92,7 +120,8 @@ async fn wait_until_ready(child: &mut ChildGuard, client: &reqwest::Client, url:
         };
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for {url}; last_err = {err}"
+            "timed out waiting for {url}; last_err = {err}\nlogs:\n{}",
+            child.read_logs()
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -161,8 +190,7 @@ async fn admin_tls_false_serves_plain_http_while_main_serves_https() {
     let dir = tempfile::tempdir().unwrap();
     let (main_cert, main_key, main_pem) = self_signed_pems_in(dir.path(), "main");
     let db = dir.path().join("outbox.db");
-    let main_port = free_port();
-    let admin_port = free_port();
+    let (main_port, admin_port) = free_port_pair();
     let token = "admin-token-for-plain-http-test-123456";
 
     let config_path = dir.path().join("config.toml");
@@ -228,8 +256,7 @@ async fn admin_tls_custom_serves_distinct_cert_from_main() {
     let (main_cert, main_key, main_pem) = self_signed_pems_in(dir.path(), "main");
     let (admin_cert, admin_key, admin_pem) = self_signed_pems_in(dir.path(), "admin");
     let db = dir.path().join("outbox.db");
-    let main_port = free_port();
-    let admin_port = free_port();
+    let (main_port, admin_port) = free_port_pair();
     let token = "admin-token-for-custom-tls-test-123456";
 
     let config_path = dir.path().join("config.toml");
@@ -310,7 +337,7 @@ webhook_secret = "s3cret"
         std::fs::copy(&rotated_key, &admin_key).unwrap();
 
         let status = std::process::Command::new("kill")
-            .args(["-HUP", &gateway.0.id().to_string()])
+            .args(["-HUP", &gateway.child.id().to_string()])
             .status()
             .expect("failed to send SIGHUP");
         assert!(status.success(), "kill -HUP failed");
@@ -325,13 +352,245 @@ webhook_secret = "s3cret"
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for SIGHUP admin TLS reload"
+                "timed out waiting for SIGHUP admin TLS reload\nlogs:\n{}",
+                gateway.read_logs()
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
         // Main still serves cert A after reload.
         assert_eq!(client_a.get(&main_url).send().await.unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn admin_tls_custom_without_top_level_tls_serves_https_while_main_serves_http() {
+    telegateway::ensure_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let (admin_cert, admin_key, admin_pem) = self_signed_pems_in(dir.path(), "admin");
+    let db = dir.path().join("outbox.db");
+    let (main_port, admin_port) = free_port_pair();
+    let token = "admin-token-for-admin-only-tls-123456";
+
+    let config_path = dir.path().join("config.toml");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:{main_port}"
+
+[outbox]
+path = "{db}"
+
+[admin]
+token = "{token}"
+listen = "127.0.0.1:{admin_port}"
+
+[admin.tls]
+cert_path = "{admin_cert}"
+key_path = "{admin_key}"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:1/webhook"
+webhook_secret = "s3cret"
+"#,
+        db = db.display(),
+        admin_cert = admin_cert.display(),
+        admin_key = admin_key.display(),
+    );
+    std::fs::write(&config_path, toml).unwrap();
+
+    let mut gateway = spawn_gateway(&config_path);
+    let plain_client = reqwest::Client::new();
+    let admin_client = client_trusting_only(&admin_pem);
+    let main_http_url = format!("http://127.0.0.1:{main_port}/healthz");
+    let admin_https_url = format!("https://127.0.0.1:{admin_port}/outbox");
+
+    wait_until_ready(&mut gateway, &plain_client, &main_http_url).await;
+
+    // Main serves plain HTTP and rejects HTTPS.
+    assert_eq!(
+        plain_client
+            .get(&main_http_url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        admin_client
+            .get(format!("https://127.0.0.1:{main_port}/healthz"))
+            .send()
+            .await
+            .is_err(),
+        "main listener should not serve HTTPS without top-level [tls]"
+    );
+
+    // Admin serves HTTPS with its custom cert and rejects plain HTTP.
+    assert_eq!(
+        admin_client
+            .get(&admin_https_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        plain_client
+            .get(format!("http://127.0.0.1:{admin_port}/outbox"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .is_err(),
+        "admin listener with [admin.tls] should reject plain HTTP"
+    );
+
+    // On Unix, verify SIGHUP reloads [admin.tls] even when top-level [tls] is absent.
+    #[cfg(unix)]
+    {
+        let (rotated_cert, rotated_key, rotated_pem) =
+            self_signed_pems_in(dir.path(), "admin-rotated");
+        std::fs::copy(&rotated_cert, &admin_cert).unwrap();
+        std::fs::copy(&rotated_key, &admin_key).unwrap();
+
+        let status = std::process::Command::new("kill")
+            .args(["-HUP", &gateway.child.id().to_string()])
+            .status()
+            .expect("failed to send SIGHUP");
+        assert!(status.success(), "kill -HUP failed");
+
+        let rotated_client = client_trusting_only(&rotated_pem);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(resp) = rotated_client
+                .get(&admin_https_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                && resp.status() == 200
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for SIGHUP admin-only TLS reload\nlogs:\n{}",
+                gateway.read_logs()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_tls_inherited_reloads_both_listeners_on_sighup() {
+    telegateway::ensure_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let (main_cert, main_key, main_pem) = self_signed_pems_in(dir.path(), "main");
+    let db = dir.path().join("outbox.db");
+    let (main_port, admin_port) = free_port_pair();
+    let token = "admin-token-for-inherited-tls-123456";
+
+    let config_path = dir.path().join("config.toml");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:{main_port}"
+
+[outbox]
+path = "{db}"
+
+[tls]
+cert_path = "{main_cert}"
+key_path = "{main_key}"
+
+[admin]
+token = "{token}"
+listen = "127.0.0.1:{admin_port}"
+tls = true
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:1/webhook"
+webhook_secret = "s3cret"
+"#,
+        db = db.display(),
+        main_cert = main_cert.display(),
+        main_key = main_key.display(),
+    );
+    std::fs::write(&config_path, toml).unwrap();
+
+    let mut gateway = spawn_gateway(&config_path);
+    let client_a = client_trusting_only(&main_pem);
+    let main_url = format!("https://127.0.0.1:{main_port}/healthz");
+    let admin_url = format!("https://127.0.0.1:{admin_port}/outbox");
+
+    wait_until_ready(&mut gateway, &client_a, &main_url).await;
+
+    // Both main and admin initially present cert A.
+    assert_eq!(client_a.get(&main_url).send().await.unwrap().status(), 200);
+    assert_eq!(
+        client_a
+            .get(&admin_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // On Unix, rotating top-level [tls] and sending SIGHUP updates BOTH listeners.
+    #[cfg(unix)]
+    {
+        let (rotated_cert, rotated_key, rotated_pem) =
+            self_signed_pems_in(dir.path(), "main-rotated");
+        std::fs::copy(&rotated_cert, &main_cert).unwrap();
+        std::fs::copy(&rotated_key, &main_key).unwrap();
+
+        let status = std::process::Command::new("kill")
+            .args(["-HUP", &gateway.child.id().to_string()])
+            .status()
+            .expect("failed to send SIGHUP");
+        assert!(status.success(), "kill -HUP failed");
+
+        let client_b = client_trusting_only(&rotated_pem);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let main_ok = matches!(
+                client_b.get(&main_url).send().await,
+                Ok(resp) if resp.status() == 200
+            );
+            let admin_ok = matches!(
+                client_b.get(&admin_url).bearer_auth(token).send().await,
+                Ok(resp) if resp.status() == 200
+            );
+            if main_ok && admin_ok {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for SIGHUP reload on both main (ok={main_ok}) and admin (ok={admin_ok})\nlogs:\n{}",
+                gateway.read_logs()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Fresh connections trusting only the old CA now fail on both listeners.
+        let fresh_old_client = client_trusting_only(&main_pem);
+        assert!(
+            fresh_old_client.get(&main_url).send().await.is_err(),
+            "main listener should no longer serve rotated-out certificate"
+        );
+        assert!(
+            fresh_old_client
+                .get(&admin_url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .is_err(),
+            "admin listener should no longer serve rotated-out certificate"
+        );
     }
 }
 

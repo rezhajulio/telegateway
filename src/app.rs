@@ -106,6 +106,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
 
     let policy = AdmissionPolicy::new(&config.bots);
     let admin_listen = config.admin.as_ref().and_then(|a| a.listen.clone());
+    let admin_has_tls = config.admin_tls().is_some();
     let bot_attrs: HashMap<String, _> = config
         .bots
         .iter()
@@ -158,7 +159,19 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
     };
 
     let (router, admin_router) = match admin_listen {
-        Some(_) => {
+        Some(listen_addr) => {
+            if !admin_has_tls
+                && listen_addr
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| !addr.ip().is_loopback())
+            {
+                tracing::warn!(
+                    admin_listen = %listen_addr,
+                    "admin.listen is bound to a non-loopback address without TLS; \
+                     the admin bearer token will travel in cleartext — bind to a loopback \
+                     address, enable [tls]/[admin.tls], or terminate TLS in front of it"
+                );
+            }
             let admin_router = build_admin_routes(&state)
                 .layer(base_middleware.clone())
                 .with_state(state.clone());

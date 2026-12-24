@@ -193,26 +193,33 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         None
     };
 
-    let admin_rustls_config = match cfg.admin_tls() {
-        None => None,
-        Some(resolved) => match cfg.admin.as_ref().and_then(|a| a.tls.as_ref()) {
-            Some(config::AdminTlsConfig::Custom(_)) => {
+    let admin_rustls_config = if admin_router.is_some() {
+        match cfg.admin.as_ref().and_then(|a| a.tls.as_ref()) {
+            None => main_rustls_config.clone(),
+            Some(config::AdminTlsConfig::Inherit(false)) => None,
+            Some(config::AdminTlsConfig::Inherit(true)) => Some(
+                main_rustls_config
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("admin.tls = true requires top-level [tls]"))?,
+            ),
+            Some(config::AdminTlsConfig::Custom(tls)) => {
                 let r_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
-                    &resolved.cert_path,
-                    &resolved.key_path,
+                    &tls.cert_path,
+                    &tls.key_path,
                 )
                 .await
                 .context("failed to load admin TLS certificate/key")?;
                 tls_reload_targets.push(TlsReloadTarget {
                     label: "admin",
                     rustls_config: r_cfg.clone(),
-                    cert_path: resolved.cert_path.clone(),
-                    key_path: resolved.key_path.clone(),
+                    cert_path: tls.cert_path.clone(),
+                    key_path: tls.key_path.clone(),
                 });
                 Some(r_cfg)
             }
-            _ => main_rustls_config.clone(),
-        },
+        }
+    } else {
+        None
     };
 
     let main_shutdown_rx = shutdown_rx.clone();

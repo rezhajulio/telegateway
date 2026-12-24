@@ -249,8 +249,7 @@ fn default_max_cooldown_secs() -> u64 {
 }
 
 /// TLS setting for a dedicated `admin.listen` listener.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminTlsConfig {
     /// `false` forces plain HTTP on `admin.listen` even when top-level
     /// `[tls]` is enabled; `true` reuses top-level `[tls]` (which must be
@@ -258,6 +257,41 @@ pub enum AdminTlsConfig {
     Inherit(bool),
     /// Dedicated TLS certificate and private key for `admin.listen`.
     Custom(TlsConfig),
+}
+
+impl<'de> Deserialize<'de> for AdminTlsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AdminTlsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AdminTlsVisitor {
+            type Value = AdminTlsConfig;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a boolean or a TLS table with `cert_path` and `key_path`")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AdminTlsConfig::Inherit(v))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let tls =
+                    TlsConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(AdminTlsConfig::Custom(tls))
+            }
+        }
+
+        deserializer.deserialize_any(AdminTlsVisitor)
+    }
 }
 
 /// Admin API settings. The token guards the `/outbox/*` routes.
@@ -1420,15 +1454,37 @@ webhook_secret = "webhook-secret-value-12345"
             "unexpected error: {err}"
         );
 
-        // Unknown field under [admin.tls]
+        // Unknown field under [admin.tls] preserves exact serde field-level error
         let unknown = format!(
-            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"a\"\nkey_path = \"b\"\nextra = 1\n",
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_paht = \"a\"\nkey_path = \"b\"\n",
             valid_toml()
         );
         let err = load_from_str(&unknown).unwrap_err();
         assert!(
-            matches!(err, ConfigError::Parse(_)),
-            "expected ConfigError::Parse for unknown field in [admin.tls], got: {err}"
+            matches!(&err, ConfigError::Parse(e) if e.message().contains("unknown field `cert_paht`")),
+            "expected field-level unknown field error for [admin.tls], got: {err}"
+        );
+
+        // Missing required field under [admin.tls]
+        let missing_key = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"a\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&missing_key).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.message().contains("missing field `key_path`")),
+            "expected missing field error for [admin.tls], got: {err}"
+        );
+
+        // Wrong type for admin.tls
+        let wrong_type = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\ntls = \"yes\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&wrong_type).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.message().contains("a boolean or a TLS table")),
+            "expected expecting-message error for admin.tls wrong type, got: {err}"
         );
     }
 
