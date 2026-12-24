@@ -212,7 +212,8 @@ reports 0 for idle bots. SIGTERM / SIGINT trigger graceful shutdown with
 provider flush; dispatchers finish any in-flight delivery before stopping.
 If a dispatcher task exits unexpectedly, the process terminates with non-zero
 status so the orchestrator can restart it. SIGHUP triggers live reloading of
-TLS certificate and private key files.
+all configured TLS certificate and private key files (`[tls]` and any custom
+`[admin.tls]`).
 ## 11. Failure handling
 
 - The outbox is the durability boundary: once Telegram gets a 200, the
@@ -230,7 +231,8 @@ TLS certificate and private key files.
 
 Single static binary. Recommended topology: TLS edge → telegateway →
 bots, all on one private container network. Without an edge, the gateway
-terminates TLS itself from the `[tls]` config section. The gateway keeps
+terminates TLS itself from the `[tls]` config section (and optionally
+overrides TLS on a dedicated `admin.listen` via `admin.tls`). The gateway keeps
 local state in the outbox SQLite file (bind-mounted or on a volume in
 containers); rate-limiter state is in-memory and safe to lose. Single-node
 by design: replicating the gateway would need shared outbox storage.

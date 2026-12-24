@@ -108,7 +108,7 @@ fn default_rate_limit() -> u32 {
 
 /// TLS termination with certificates you provide. For setups with a reverse
 /// proxy in front, leave this out and terminate TLS there instead.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Path to the PEM-encoded certificate chain.
@@ -248,6 +248,18 @@ fn default_max_cooldown_secs() -> u64 {
     600
 }
 
+/// TLS setting for a dedicated `admin.listen` listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum AdminTlsConfig {
+    /// `false` forces plain HTTP on `admin.listen` even when top-level
+    /// `[tls]` is enabled; `true` reuses top-level `[tls]` (which must be
+    /// configured).
+    Inherit(bool),
+    /// Dedicated TLS certificate and private key for `admin.listen`.
+    Custom(TlsConfig),
+}
+
 /// Admin API settings. The token guards the `/outbox/*` routes.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +270,28 @@ pub struct AdminConfig {
     /// share the main `listen` address.
     #[serde(default)]
     pub listen: Option<String>,
+    /// Optional TLS setting for the dedicated `admin.listen` listener.
+    ///
+    /// When omitted, `admin.listen` inherits top-level `[tls]`. Set
+    /// `tls = false` for plain HTTP, `tls = true` to require inheriting
+    /// top-level `[tls]`, or `[admin.tls]` for a dedicated certificate and key.
+    #[serde(default)]
+    pub tls: Option<AdminTlsConfig>,
+}
+
+impl AdminConfig {
+    /// Resolve the effective TLS configuration for a dedicated `admin.listen`
+    /// listener given the top-level `[tls]` setting.
+    ///
+    /// Returns `None` when `admin.tls = false`, or when `admin.tls` is omitted
+    /// and top-level `[tls]` is not configured.
+    pub fn resolve_tls<'a>(&'a self, main_tls: Option<&'a TlsConfig>) -> Option<&'a TlsConfig> {
+        match self.tls.as_ref() {
+            None | Some(AdminTlsConfig::Inherit(true)) => main_tls,
+            Some(AdminTlsConfig::Inherit(false)) => None,
+            Some(AdminTlsConfig::Custom(tls)) => Some(tls),
+        }
+    }
 }
 
 impl fmt::Debug for AdminConfig {
@@ -265,6 +299,7 @@ impl fmt::Debug for AdminConfig {
         f.debug_struct("AdminConfig")
             .field("token", &"[REDACTED]")
             .field("listen", &self.listen)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -494,6 +529,24 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
                 ));
             }
         }
+        if admin.tls.is_some() && admin.listen.is_none() {
+            return Err(ConfigError::Validation(
+                "`admin.tls` requires `admin.listen` to be set".to_owned(),
+            ));
+        }
+        match &admin.tls {
+            None | Some(AdminTlsConfig::Inherit(false)) => {}
+            Some(AdminTlsConfig::Inherit(true)) => {
+                if config.tls.is_none() {
+                    return Err(ConfigError::Validation(
+                        "`admin.tls = true` requires top-level `[tls]` to be configured".to_owned(),
+                    ));
+                }
+            }
+            Some(AdminTlsConfig::Custom(admin_tls)) => {
+                validate_tls_files("admin.tls", admin_tls)?;
+            }
+        }
     }
 
     if let Some(otel) = &config.otel {
@@ -508,23 +561,29 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     if let Some(tls) = &config.tls {
-        for (name, path) in [
-            ("tls.cert_path", tls.cert_path.as_str()),
-            ("tls.key_path", tls.key_path.as_str()),
-        ] {
-            if path.trim().is_empty() {
-                return Err(ConfigError::Validation(format!(
-                    "`{name}` must not be empty"
-                )));
-            }
-            if !Path::new(path).is_file() {
-                return Err(ConfigError::Validation(format!(
-                    "`{name}`: file not found: {path}"
-                )));
-            }
-        }
+        validate_tls_files("tls", tls)?;
     }
 
+    Ok(())
+}
+
+fn validate_tls_files(prefix: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
+    for (field, path) in [
+        ("cert_path", tls.cert_path.as_str()),
+        ("key_path", tls.key_path.as_str()),
+    ] {
+        let name = format!("{prefix}.{field}");
+        if path.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "`{name}` must not be empty"
+            )));
+        }
+        if !Path::new(path).is_file() {
+            return Err(ConfigError::Validation(format!(
+                "`{name}`: file not found: {path}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -570,6 +629,18 @@ const KNOWN_UPDATE_TYPES: &[&str] = &[
 ];
 
 impl Config {
+    /// Resolve the effective TLS configuration for a dedicated `admin.listen`
+    /// listener.
+    ///
+    /// Returns `None` when `[admin]` or `admin.listen` is unset, when
+    /// `admin.tls = false`, or when `admin.tls` is omitted and top-level
+    /// `[tls]` is not configured.
+    pub fn admin_tls(&self) -> Option<&TlsConfig> {
+        let admin = self.admin.as_ref()?;
+        admin.listen.as_ref()?;
+        admin.resolve_tls(self.tls.as_ref())
+    }
+
     /// Returns `(bot_id, update_type)` pairs for any `allowed_updates` entries
     /// not in [`KNOWN_UPDATE_TYPES`]. Intended to be logged once a `tracing`
     /// subscriber has been initialized.
@@ -1193,5 +1264,200 @@ webhook_secret = "webhook-secret-value-12345"
         assert!(!debug.contains("query-secret"));
         assert!(debug.contains("http://127.0.0.1:8081/[REDACTED]"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    fn dummy_pem_pair(dir: &tempfile::TempDir, name: &str) -> (String, String) {
+        let cert = dir.path().join(format!("{name}-cert.pem"));
+        let key = dir.path().join(format!("{name}-key.pem"));
+        std::fs::write(&cert, "pem").unwrap();
+        std::fs::write(&key, "pem").unwrap();
+        (cert.display().to_string(), key.display().to_string())
+    }
+
+    #[test]
+    fn admin_tls_omitted_inherits_top_level_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = dummy_pem_pair(&dir, "main");
+
+        // Without top-level [tls]
+        let no_tls = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&no_tls).unwrap();
+        assert_eq!(cfg.admin_tls(), None);
+
+        // With top-level [tls]
+        let with_tls = format!("{no_tls}\n[tls]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n");
+        let cfg = load_from_str(&with_tls).unwrap();
+        assert_eq!(
+            cfg.admin_tls(),
+            Some(&TlsConfig {
+                cert_path: cert,
+                key_path: key,
+            })
+        );
+    }
+
+    #[test]
+    fn admin_tls_false_disables_tls_even_with_top_level_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = dummy_pem_pair(&dir, "main");
+        let text = format!(
+            "{}\n[tls]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\ntls = false\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&text).unwrap();
+        assert_eq!(
+            cfg.admin.as_ref().unwrap().tls,
+            Some(AdminTlsConfig::Inherit(false))
+        );
+        assert!(cfg.tls.is_some());
+        assert_eq!(cfg.admin_tls(), None);
+
+        // Debug includes tls and still redacts token
+        let debug = format!("{:?}", cfg.admin.as_ref().unwrap());
+        assert!(debug.contains("Inherit(false)"));
+        assert!(!debug.contains("12345678901234567890123456789012"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn admin_tls_true_requires_top_level_tls() {
+        // Without top-level [tls]: fails validation
+        let without_tls = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\ntls = true\n",
+            valid_toml()
+        );
+        let err = load_from_str(&without_tls).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("`admin.tls = true` requires top-level `[tls]` to be configured")),
+            "unexpected error: {err}"
+        );
+
+        // With top-level [tls]: succeeds and resolves to top-level [tls]
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = dummy_pem_pair(&dir, "main");
+        let with_tls =
+            format!("{without_tls}\n[tls]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n");
+        let cfg = load_from_str(&with_tls).unwrap();
+        assert_eq!(
+            cfg.admin.as_ref().unwrap().tls,
+            Some(AdminTlsConfig::Inherit(true))
+        );
+        assert_eq!(
+            cfg.admin_tls(),
+            Some(&TlsConfig {
+                cert_path: cert,
+                key_path: key,
+            })
+        );
+    }
+
+    #[test]
+    fn admin_tls_custom_cert_works_with_and_without_top_level_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main_cert, main_key) = dummy_pem_pair(&dir, "main");
+        let (admin_cert, admin_key) = dummy_pem_pair(&dir, "admin");
+
+        // Without top-level [tls]
+        let admin_only = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"{admin_cert}\"\nkey_path = \"{admin_key}\"\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&admin_only).unwrap();
+        assert!(cfg.tls.is_none());
+        assert_eq!(
+            cfg.admin_tls(),
+            Some(&TlsConfig {
+                cert_path: admin_cert.clone(),
+                key_path: admin_key.clone(),
+            })
+        );
+
+        // With distinct top-level [tls]
+        let both = format!(
+            "{admin_only}\n[tls]\ncert_path = \"{main_cert}\"\nkey_path = \"{main_key}\"\n"
+        );
+        let cfg = load_from_str(&both).unwrap();
+        assert_eq!(
+            cfg.tls,
+            Some(TlsConfig {
+                cert_path: main_cert,
+                key_path: main_key,
+            })
+        );
+        assert_eq!(
+            cfg.admin_tls(),
+            Some(&TlsConfig {
+                cert_path: admin_cert,
+                key_path: admin_key,
+            })
+        );
+    }
+
+    #[test]
+    fn admin_tls_custom_rejects_missing_or_empty_files_and_unknown_fields() {
+        // Missing files
+        let missing = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"/nonexistent/admin-cert.pem\"\nkey_path = \"/nonexistent/admin-key.pem\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&missing).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("admin.tls.cert_path")),
+            "unexpected error: {err}"
+        );
+
+        // Empty cert_path
+        let empty = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"\"\nkey_path = \"/nonexistent/admin-key.pem\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&empty).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("`admin.tls.cert_path` must not be empty")),
+            "unexpected error: {err}"
+        );
+
+        // Unknown field under [admin.tls]
+        let unknown = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nlisten = \"127.0.0.1:9090\"\n[admin.tls]\ncert_path = \"a\"\nkey_path = \"b\"\nextra = 1\n",
+            valid_toml()
+        );
+        let err = load_from_str(&unknown).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Parse(_)),
+            "expected ConfigError::Parse for unknown field in [admin.tls], got: {err}"
+        );
+    }
+
+    #[test]
+    fn admin_tls_requires_admin_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = dummy_pem_pair(&dir, "admin");
+
+        for (label, snippet) in [
+            ("tls = false", "tls = false\n".to_owned()),
+            (
+                "tls = true",
+                format!("tls = true\n[tls]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n"),
+            ),
+            (
+                "[admin.tls]",
+                format!("[admin.tls]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n"),
+            ),
+        ] {
+            let text = format!(
+                "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\n{snippet}",
+                valid_toml()
+            );
+            let err = load_from_str(&text)
+                .expect_err(&format!("expected {label} without admin.listen to fail"));
+            assert!(
+                matches!(&err, ConfigError::Validation(msg) if msg.contains("`admin.tls` requires `admin.listen` to be set")),
+                "unexpected error for {label}: {err}"
+            );
+        }
     }
 }
