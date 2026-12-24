@@ -45,10 +45,20 @@ pub struct Metrics {
     pub updates_dead_lettered: Counter<u64>,
     /// Admin replay deliveries.
     pub updates_replayed: Counter<u64>,
+    /// Updates rejected by per-chat rate limiting.
+    pub updates_rate_limited: Counter<u64>,
+    /// Duplicate updates ignored on ingress.
+    pub updates_duplicate: Counter<u64>,
+    /// Updates shed with HTTP 503 due to queue cap or outbox error.
+    pub updates_shed: Counter<u64>,
+    /// Inbound webhook requests rejected with HTTP 4xx.
+    pub updates_rejected: Counter<u64>,
     /// Downstream delivery latency, in milliseconds.
     pub delivery_latency_ms: Histogram<f64>,
     /// Pending outbox rows per bot.
     pub outbox_pending: Gauge<u64>,
+    /// Dead-lettered outbox rows per bot.
+    pub outbox_dead: Gauge<u64>,
     /// Breaker state per bot: 0 closed, 1 open, 2 half-open.
     pub breaker_state: Gauge<i64>,
 }
@@ -76,6 +86,22 @@ impl Metrics {
                 .u64_counter("telegateway.updates.replayed")
                 .with_description("Admin replay deliveries")
                 .build(),
+            updates_rate_limited: meter
+                .u64_counter("telegateway.updates.rate_limited")
+                .with_description("Updates rejected by per-chat rate limiting")
+                .build(),
+            updates_duplicate: meter
+                .u64_counter("telegateway.updates.duplicate")
+                .with_description("Duplicate updates ignored on ingress")
+                .build(),
+            updates_shed: meter
+                .u64_counter("telegateway.updates.shed")
+                .with_description("Updates shed with HTTP 503 due to queue cap or outbox error")
+                .build(),
+            updates_rejected: meter
+                .u64_counter("telegateway.updates.rejected")
+                .with_description("Inbound webhook requests rejected with HTTP 4xx")
+                .build(),
             delivery_latency_ms: meter
                 .f64_histogram("telegateway.delivery.latency")
                 .with_unit("ms")
@@ -84,6 +110,10 @@ impl Metrics {
             outbox_pending: meter
                 .u64_gauge("telegateway.outbox.pending")
                 .with_description("Pending outbox rows per bot")
+                .build(),
+            outbox_dead: meter
+                .u64_gauge("telegateway.outbox.dead")
+                .with_description("Dead-lettered outbox rows per bot")
                 .build(),
             breaker_state: meter
                 .i64_gauge("telegateway.breaker.state")
@@ -106,6 +136,21 @@ pub fn metrics() -> &'static Metrics {
 /// The attribute set every metric carries: the bot the measurement is for.
 pub fn bot_attrs(bot_id: &str) -> [KeyValue; 1] {
     [KeyValue::new("bot_id", bot_id.to_owned())]
+}
+
+/// Attributes for an HTTP 404 rejection targeting an unconfigured bot id.
+/// Omits `bot_id` intentionally so untrusted path parameters cannot cause
+/// unbounded metric cardinality.
+pub fn unknown_bot_rejection_attrs() -> [KeyValue; 1] {
+    [KeyValue::new("reason", "unknown_bot")]
+}
+
+/// Attributes for an HTTP 4xx rejection on a configured bot.
+pub fn bot_rejection_attrs(bot_id: &str, reason: &'static str) -> [KeyValue; 2] {
+    [
+        KeyValue::new("bot_id", bot_id.to_owned()),
+        KeyValue::new("reason", reason),
+    ]
 }
 
 type OtelTracingLayer = tracing_opentelemetry::OpenTelemetryLayer<

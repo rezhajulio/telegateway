@@ -29,18 +29,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Dispatcher::breaker_state`) returning a sorted per-bot operational snapshot
   of live circuit-breaker state (`closed`, `open`, `half_open`, or `unknown` if
   a breaker handle is omitted) and per-status outbox row counts.
+- Operational OpenTelemetry metrics in `otel::Metrics`:
+  `telegateway.updates.rate_limited`, `telegateway.updates.duplicate`,
+  `telegateway.updates.shed`, `telegateway.updates.rejected` (with
+  cardinality-safe `reason` labels — never attaching untrusted `bot_id` on
+  `unknown_bot` 404s), and `telegateway.outbox.dead`.
+- `Store::gauge_counts` and `OutboxGaugeCounts` to fetch per-bot `pending` and
+  `dead` outbox counts in a single SQLite query.
+- Zero-dependency in-process `metrics::MetricsRegistry` and optional Prometheus
+  scrape endpoint `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`),
+  enabled via `admin.metrics = true` on the admin router (guarded by
+  `require_admin_auth`, isolated on `admin.listen` when set, and functional
+  even without `[otel]`).
+- `Dispatcher::with_metrics_registry` builder method to attach a
+  `MetricsRegistry` without breaking `Dispatcher::new` callers.
 
 ### Changed
 
-- **Breaking:** `AdminConfig` added a public `tls: Option<AdminTlsConfig>`
-  field; library callers constructing `AdminConfig` literally must supply it.
-- **Breaking:** `AppState` added a public `breakers` field (plus
-  `AppState::breaker(&self, id)` helper); library callers constructing
-  `AppState` literally must supply it.
+- **Breaking:** `AdminConfig` added public fields `tls: Option<AdminTlsConfig>`
+  and `metrics: bool` (defaults to `false` in TOML); library callers
+  constructing `AdminConfig` literally must supply them.
+- **Breaking:** `AppState` added public fields `breakers` (plus
+  `AppState::breaker(&self, id)` helper) and `metrics: Arc<MetricsRegistry>`;
+  library callers constructing `AppState` literally must supply them.
 - **Breaking:** `routes::admin::ListQuery` added a public `before_id: Option<i64>`
   field and `#[serde(deny_unknown_fields)]` so unknown query parameters on
   `GET /outbox` return `400 Bad Request` instead of being silently ignored;
   library callers constructing `ListQuery` literally must supply `before_id`.
+- **Breaking:** `otel::Metrics` added public fields `updates_rate_limited`,
+  `updates_duplicate`, `updates_shed`, `updates_rejected`, and `outbox_dead`;
+  library callers constructing `otel::Metrics` literally must supply them.
 
 ## [0.3.0] - 2026-12-24
 

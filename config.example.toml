@@ -21,9 +21,9 @@ listen = "127.0.0.1:8080"
 # cooldown_secs = 60
 # max_cooldown_secs = 600
 
-# Admin API: guards the /outbox listing and /outbox/replay routes.
-# The routes are not registered without this section. Token must be at least
-# 32 printable non-whitespace ASCII characters.
+# Admin API: guards /outbox, /outbox/replay, /outbox/requeue, /status, and
+# optional /metrics routes. The routes are not registered without this section.
+# Token must be at least 32 printable non-whitespace ASCII characters.
 # [admin]
 # token = "change-me-to-a-long-random-value-at-least-32-chars"
 # Optional: serve admin routes on a separate socket address. When set, admin
@@ -37,6 +37,9 @@ listen = "127.0.0.1:8080"
 # [admin.tls]
 # cert_path = "/etc/telegateway/admin-fullchain.pem"
 # key_path = "/etc/telegateway/admin-privkey.pem"
+# Optional: expose a Prometheus text-format scrape endpoint at GET /metrics
+# on the admin router (requires the admin bearer token; defaults to false).
+# metrics = true
 # OpenTelemetry: export traces and metrics via OTLP/HTTP to a collector.
 # Without this section, nothing leaves the process. A dead collector only
 # drops telemetry; it never breaks the gateway.

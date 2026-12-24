@@ -79,6 +79,9 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .build()
         .context("failed to build outbound HTTP client")?;
 
+    let metrics = Arc::new(crate::metrics::MetricsRegistry::new(
+        config.bots.iter().map(|b| b.id.clone()),
+    ));
     let mut notifies = HashMap::new();
     let mut breakers = HashMap::new();
     let mut dispatchers = Vec::new();
@@ -101,7 +104,8 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                 notify,
                 breaker,
             )
-            .with_concurrency(config.outbox.delivery_concurrency),
+            .with_concurrency(config.outbox.delivery_concurrency)
+            .with_metrics_registry(Arc::clone(&metrics)),
         );
         breakers.insert(bot.id.clone(), dispatcher.breaker_handle());
         dispatchers.push(dispatcher);
@@ -110,6 +114,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
     let policy = AdmissionPolicy::new(&config.bots);
     let admin_listen = config.admin.as_ref().and_then(|a| a.listen.clone());
     let admin_has_tls = config.admin_tls().is_some();
+    let admin_metrics = config.admin.as_ref().is_some_and(|a| a.metrics);
     let bot_attrs: HashMap<String, _> = config
         .bots
         .iter()
@@ -124,6 +129,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         notifies: Arc::new(notifies),
         breakers: Arc::new(breakers),
         bot_attrs: Arc::new(bot_attrs),
+        metrics,
         admin_token: config.admin.map(|a| a.token),
         max_pending: config.outbox.max_pending,
     };
@@ -151,17 +157,20 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .route("/webhooks/{bot_id}", post(routes::webhook::webhook_handler))
         .layer(make_guard());
 
-    let build_admin_routes = |state: &AppState| {
-        Router::new()
+    let build_admin_routes = |state: &AppState, enable_metrics: bool| {
+        let mut r = Router::new()
             .route("/outbox", get(routes::admin::list_outbox))
             .route("/outbox/replay", post(routes::admin::replay))
             .route("/outbox/requeue", post(routes::admin::requeue))
-            .route("/status", get(routes::admin::status))
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                routes::admin::require_admin_auth,
-            ))
-            .layer(make_guard())
+            .route("/status", get(routes::admin::status));
+        if enable_metrics {
+            r = r.route("/metrics", get(routes::admin::metrics));
+        }
+        r.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            routes::admin::require_admin_auth,
+        ))
+        .layer(make_guard())
     };
 
     let (router, admin_router) = match admin_listen {
@@ -178,7 +187,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                      address, enable [tls]/[admin.tls], or terminate TLS in front of it"
                 );
             }
-            let admin_router = build_admin_routes(&state)
+            let admin_router = build_admin_routes(&state, admin_metrics)
                 .layer(base_middleware.clone())
                 .with_state(state.clone());
             let public_router = probe_routes
@@ -190,13 +199,18 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         None => {
             let mut router = probe_routes.merge(webhook_routes);
             if state.admin_token.is_some() {
+                let paths = if admin_metrics {
+                    "/outbox, /outbox/replay, /outbox/requeue, /status, /metrics"
+                } else {
+                    "/outbox, /outbox/replay, /outbox/requeue, /status"
+                };
                 tracing::warn!(
-                    "admin routes (/outbox, /outbox/replay, /outbox/requeue, /status) are mounted on the public listener \
+                    "admin routes ({paths}) are mounted on the public listener \
                      because [admin] token is set but admin.listen is not; these endpoints are \
                      reachable by anyone who can reach `listen` — set a dedicated admin.listen \
                      to isolate them"
                 );
-                router = router.merge(build_admin_routes(&state));
+                router = router.merge(build_admin_routes(&state, admin_metrics));
             }
             let router = router.layer(base_middleware).with_state(state);
             (router, None)

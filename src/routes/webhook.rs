@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{outbox::InsertOutcome, state::AppState, telegram};
+use crate::{metrics::RejectionReason, outbox::InsertOutcome, state::AppState, telegram};
 
 /// Telegram's header carrying the webhook secret configured via `setWebhook`.
 const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
@@ -39,6 +39,10 @@ pub async fn webhook_handler(
     let bot = match state.bot(&bot_id) {
         Some(bot) => bot,
         None => {
+            crate::otel::metrics()
+                .updates_rejected
+                .add(1, &crate::otel::unknown_bot_rejection_attrs());
+            state.metrics.inc_rejected_unknown_bot();
             tracing::warn!("unknown bot");
             return (StatusCode::NOT_FOUND, "unknown bot").into_response();
         }
@@ -47,6 +51,13 @@ pub async fn webhook_handler(
     tracing::Span::current().record("bot_id", bot.id.as_str());
 
     if !secret_ok(&headers, &bot.webhook_secret) {
+        crate::otel::metrics().updates_rejected.add(
+            1,
+            &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::BadSecret.as_str()),
+        );
+        state
+            .metrics
+            .inc_rejected(&bot.id, RejectionReason::BadSecret);
         tracing::warn!(bot_id = %bot.id, "rejected: bad webhook secret");
         return (StatusCode::UNAUTHORIZED, "bad webhook secret").into_response();
     }
@@ -54,6 +65,13 @@ pub async fn webhook_handler(
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
+            crate::otel::metrics().updates_rejected.add(
+                1,
+                &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::InvalidUtf8.as_str()),
+            );
+            state
+                .metrics
+                .inc_rejected(&bot.id, RejectionReason::InvalidUtf8);
             tracing::warn!(bot_id = %bot.id, "rejected: invalid utf-8 payload");
             return (StatusCode::BAD_REQUEST, "invalid utf-8 payload").into_response();
         }
@@ -62,6 +80,13 @@ pub async fn webhook_handler(
     let envelope = match telegram::envelope_from_str(body_str) {
         Ok(envelope) => envelope,
         Err(err) => {
+            crate::otel::metrics().updates_rejected.add(
+                1,
+                &crate::otel::bot_rejection_attrs(&bot.id, RejectionReason::BadEnvelope.as_str()),
+            );
+            state
+                .metrics
+                .inc_rejected(&bot.id, RejectionReason::BadEnvelope);
             tracing::warn!(bot_id = %bot.id, error = %err, "rejected: bad update envelope");
             return (StatusCode::BAD_REQUEST, "bad update envelope").into_response();
         }
@@ -87,6 +112,10 @@ pub async fn webhook_handler(
         .await
     {
         Ok(precheck) if precheck.exists => {
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_duplicate.add(1, attrs);
+            }
+            state.metrics.inc_duplicate(&bot.id);
             tracing::debug!(
                 bot_id = %bot.id,
                 update_id = envelope.update_id,
@@ -95,6 +124,10 @@ pub async fn webhook_handler(
             return (StatusCode::OK, "ok").into_response();
         }
         Ok(precheck) if (precheck.pending_total as u64) >= state.max_pending => {
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_shed.add(1, attrs);
+            }
+            state.metrics.inc_shed(&bot.id);
             tracing::warn!(
                 bot_id = %bot_id,
                 pending = precheck.pending_total,
@@ -105,6 +138,10 @@ pub async fn webhook_handler(
         }
         Ok(_) => {}
         Err(err) => {
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_shed.add(1, attrs);
+            }
+            state.metrics.inc_shed(&bot.id);
             tracing::error!(
                 bot_id = %bot.id,
                 update_id = envelope.update_id,
@@ -119,6 +156,10 @@ pub async fn webhook_handler(
     // token, and only the insert below can still fail (503, token stays
     // spent). The error path is rare; the cheap rejections already returned.
     if !state.policy.admit(&bot_id, envelope.chat_key) {
+        if let Some(attrs) = state.bot_attrs(&bot_id) {
+            crate::otel::metrics().updates_rate_limited.add(1, attrs);
+        }
+        state.metrics.inc_rate_limited(&bot.id);
         tracing::warn!(
             bot_id = %bot_id,
             update_id = envelope.update_id,
@@ -145,6 +186,7 @@ pub async fn webhook_handler(
             if let Some(attrs) = state.bot_attrs(&bot_id) {
                 crate::otel::metrics().updates_accepted.add(1, attrs);
             }
+            state.metrics.inc_accepted(&bot.id);
             tracing::info!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,
@@ -154,6 +196,10 @@ pub async fn webhook_handler(
             );
         }
         Ok(InsertOutcome::Duplicate) => {
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_duplicate.add(1, attrs);
+            }
+            state.metrics.inc_duplicate(&bot.id);
             tracing::debug!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,
@@ -163,6 +209,10 @@ pub async fn webhook_handler(
         Ok(InsertOutcome::CapExceeded) => {
             // Lost the cap race after `admit` spent its token. The row was not
             // stored, so Telegram's retry can still land it.
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_shed.add(1, attrs);
+            }
+            state.metrics.inc_shed(&bot.id);
             tracing::warn!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,
@@ -172,6 +222,10 @@ pub async fn webhook_handler(
             return (StatusCode::SERVICE_UNAVAILABLE, "outbox full").into_response();
         }
         Err(err) => {
+            if let Some(attrs) = state.bot_attrs(&bot_id) {
+                crate::otel::metrics().updates_shed.add(1, attrs);
+            }
+            state.metrics.inc_shed(&bot.id);
             tracing::error!(
                 bot_id = %bot_id,
                 update_id = envelope.update_id,

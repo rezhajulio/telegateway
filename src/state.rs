@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 
 use crate::{
     config::BotConfig,
+    metrics::MetricsRegistry,
     outbox::{BreakerHandle, Store},
     policy::AdmissionPolicy,
 };
@@ -30,6 +31,8 @@ pub struct AppState {
     pub breakers: Arc<HashMap<String, BreakerHandle>>,
     /// Precomputed OpenTelemetry attributes keyed by bot id.
     pub bot_attrs: Arc<HashMap<String, [KeyValue; 1]>>,
+    /// In-process atomic metrics registry (powers optional Prometheus `/metrics`).
+    pub metrics: Arc<MetricsRegistry>,
     /// Bearer token for the admin routes; `None` means they are not
     /// registered.
     pub admin_token: Option<String>,

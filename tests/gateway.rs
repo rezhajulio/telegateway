@@ -1416,7 +1416,10 @@ webhook_secret = "{SECRET}"
 #[tokio::test]
 async fn status_reports_unknown_breaker_when_handle_is_missing() {
     use std::{collections::HashMap, sync::Arc};
-    use telegateway::{outbox::Store, policy::AdmissionPolicy, routes::admin, state::AppState};
+    use telegateway::{
+        metrics::MetricsRegistry, outbox::Store, policy::AdmissionPolicy, routes::admin,
+        state::AppState,
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let db = tmp.path().join("outbox.db");
@@ -1452,6 +1455,7 @@ webhook_secret = "{SECRET}"
         // instead of silently masking the missing handle as "closed".
         breakers: Arc::new(HashMap::new()),
         bot_attrs: Arc::new(HashMap::new()),
+        metrics: Arc::new(MetricsRegistry::new(std::iter::once("demo".to_owned()))),
         admin_token: Some(ADMIN_SECRET.to_owned()),
         max_pending: 10_000,
     };
@@ -1478,4 +1482,329 @@ webhook_secret = "{SECRET}"
             ]
         })
     );
+}
+
+async fn read_text(
+    router: axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, Option<String>, String) {
+    let resp = router.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        content_type,
+        String::from_utf8(bytes.to_vec()).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn metrics_route_is_404_when_admin_metrics_disabled() {
+    let (downstream, _rx) = stub_downstream().await;
+    let (_tmp, config) = test_config_full(downstream, 30, true);
+    let built = app::build_router(config).await.unwrap();
+
+    let resp = built
+        .router
+        .oneshot(admin_get("/metrics", Some(ADMIN_SECRET)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn metrics_route_requires_admin_auth_and_isolates_on_admin_listen() {
+    let (downstream, _rx) = stub_downstream().await;
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+
+[admin]
+token = "{ADMIN_SECRET}"
+listen = "127.0.0.1:9099"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+    let admin_router = built.admin_router.expect("admin router present");
+
+    // Public router does not expose /metrics.
+    let pub_resp = built
+        .router
+        .oneshot(admin_get("/metrics", Some(ADMIN_SECRET)))
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), StatusCode::NOT_FOUND);
+
+    // Admin router requires valid bearer token.
+    let unauth = admin_router
+        .clone()
+        .oneshot(admin_get("/metrics", None))
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, content_type, body) =
+        read_text(admin_router, admin_get("/metrics", Some(ADMIN_SECRET))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(body.contains("telegateway_updates_accepted_total{bot_id=\"demo\"} 0\n"));
+}
+
+#[tokio::test]
+async fn metrics_endpoint_reflects_live_counters_gauges_and_breaker() {
+    // Controllable downstream: answers 200, 400 (permanent dead-letter), or 500 (transient/breaker).
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let mode_clone = std::sync::Arc::clone(&mode);
+    let downstream_router = axum::Router::new().route(
+        "/webhook",
+        axum::routing::post(move || {
+            let mode = std::sync::Arc::clone(&mode_clone);
+            async move {
+                let code = mode.load(std::sync::atomic::Ordering::SeqCst);
+                StatusCode::from_u16(code).unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, downstream_router).await.unwrap();
+    });
+    let downstream = format!("http://{addr}/webhook");
+
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db = tmp.path().join("outbox.db").to_str().unwrap().to_owned();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db}"
+max_pending = 2
+max_attempts = 5
+
+[circuit_breaker]
+failure_threshold = 1
+cooldown_secs = 60
+max_cooldown_secs = 600
+
+[admin]
+token = "{ADMIN_SECRET}"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream}"
+webhook_secret = "{SECRET}"
+rate_limit_per_minute = 2
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+
+    // 1. Rejections: unknown_bot (404), bad_secret (401), invalid_utf8 (400), bad_envelope (400).
+    let r = built
+        .router
+        .clone()
+        .oneshot(authed("/webhooks/untrusted_attacker_id", update(1, 1)))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let r = built
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/demo")
+                .header("content-type", "application/json")
+                .header("x-telegram-bot-api-secret-token", "wrong-secret")
+                .body(Body::from(update(1, 1).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = built
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/demo")
+                .header("content-type", "application/json")
+                .header("x-telegram-bot-api-secret-token", SECRET)
+                .body(Body::from(vec![0xffu8, 0xfe]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = built
+        .router
+        .clone()
+        .oneshot(authed("/webhooks/demo", json!({"not_an_update": true})))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Accept update 10 (chat 1) -> duplicate 10 -> deliver 10.
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(10, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(10, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    built.dispatchers[0].drain_once().await;
+
+    // 3. Admin replay of update 10 (downstream returns 200).
+    let (status, _) = read_json(
+        built.router.clone(),
+        admin_post(
+            "/outbox/replay",
+            Some(ADMIN_SECRET),
+            json!({"bot_id": "demo", "update_id": 10}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Permanent 400 dead-letter on update 11 (chat 1; exhausts chat 1's quota of 2).
+    mode.store(400, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(11, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    built.dispatchers[0].drain_once().await;
+
+    // 5. Rate-limited update 12 on chat 1 (3rd unique update for chat 1 within 1 minute).
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(12, 1)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 6. Queue cap (max_pending = 2): accept 20 (chat 2) and 21 (chat 3), then 22 is shed (503).
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(20, 2)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(21, 3)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        built
+            .router
+            .clone()
+            .oneshot(authed("/webhooks/demo", update(22, 4)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // 7. Transient 500 trips circuit breaker (threshold = 1) leaving 2 rows pending.
+    mode.store(500, std::sync::atomic::Ordering::SeqCst);
+    built.dispatchers[0].drain_once().await;
+
+    // 8. Scrape /metrics and assert every counter and gauge!
+    let (status, content_type, body) = read_text(
+        built.router.clone(),
+        admin_get("/metrics", Some(ADMIN_SECRET)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(
+        !body.contains("untrusted_attacker_id"),
+        "untrusted bot_id must never appear in metrics:\n{body}"
+    );
+    for expected in [
+        "telegateway_updates_accepted_total{bot_id=\"demo\"} 4\n",
+        "telegateway_updates_delivered_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_failed_total{bot_id=\"demo\"} 2\n",
+        "telegateway_updates_dead_lettered_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_replayed_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_rate_limited_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_duplicate_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_shed_total{bot_id=\"demo\"} 1\n",
+        "telegateway_updates_rejected_total{bot_id=\"demo\",reason=\"bad_secret\"} 1\n",
+        "telegateway_updates_rejected_total{bot_id=\"demo\",reason=\"invalid_utf8\"} 1\n",
+        "telegateway_updates_rejected_total{bot_id=\"demo\",reason=\"bad_envelope\"} 1\n",
+        "telegateway_updates_rejected_total{reason=\"unknown_bot\"} 1\n",
+        "telegateway_breaker_state{bot_id=\"demo\"} 1\n",
+        "telegateway_outbox_pending{bot_id=\"demo\"} 2\n",
+        "telegateway_outbox_dead{bot_id=\"demo\"} 1\n",
+    ] {
+        assert!(
+            body.contains(expected),
+            "expected line `{expected}` in /metrics output:\n{body}"
+        );
+    }
 }

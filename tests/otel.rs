@@ -66,8 +66,16 @@ fn otel_init_without_config_is_noop() {
     m.updates_failed.add(1, &attrs);
     m.updates_dead_lettered.add(1, &attrs);
     m.updates_replayed.add(1, &attrs);
+    m.updates_rate_limited.add(1, &attrs);
+    m.updates_duplicate.add(1, &attrs);
+    m.updates_shed.add(1, &attrs);
+    m.updates_rejected
+        .add(1, &otel::unknown_bot_rejection_attrs());
+    m.updates_rejected
+        .add(1, &otel::bot_rejection_attrs("demo", "bad_secret"));
     m.delivery_latency_ms.record(12.5, &attrs);
     m.outbox_pending.record(3, &attrs);
+    m.outbox_dead.record(2, &attrs);
     m.breaker_state.record(0, &attrs);
 }
 
@@ -153,4 +161,38 @@ async fn pending_counts_empty_when_nothing_pending() {
     let path = file.path().to_str().unwrap();
     let store = Store::open(path).await.unwrap();
     assert!(store.pending_counts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn gauge_counts_returns_pending_and_dead_in_one_query() {
+    let file = temp_db();
+    let path = file.path().to_str().unwrap();
+    let store = Store::open(path).await.unwrap();
+
+    // Empty store returns empty maps.
+    let empty = store.gauge_counts().await.unwrap();
+    assert!(empty.pending.is_empty());
+    assert!(empty.dead.is_empty());
+
+    // bot-a: 1 pending, 1 delivered, 1 dead.
+    store.insert("bot-a", 1, None, "{}").await.unwrap();
+    store.insert("bot-a", 2, None, "{}").await.unwrap();
+    store.insert("bot-a", 3, None, "{}").await.unwrap();
+    let claimed_a = store.claim_due("bot-a", 2).await.unwrap();
+    store.mark_delivered(claimed_a[0].id).await.unwrap();
+    store.mark_dead(claimed_a[1].id, "400").await.unwrap();
+
+    // bot-b: 2 dead, 0 pending.
+    store.insert("bot-b", 10, None, "{}").await.unwrap();
+    store.insert("bot-b", 11, None, "{}").await.unwrap();
+    let claimed_b = store.claim_due("bot-b", 2).await.unwrap();
+    for row in claimed_b {
+        store.mark_dead(row.id, "400").await.unwrap();
+    }
+
+    let counts = store.gauge_counts().await.unwrap();
+    assert_eq!(counts.pending.get("bot-a").copied(), Some(1));
+    assert_eq!(counts.pending.get("bot-b").copied(), None);
+    assert_eq!(counts.dead.get("bot-a").copied(), Some(1));
+    assert_eq!(counts.dead.get("bot-b").copied(), Some(2));
 }

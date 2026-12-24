@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! SQLite-backed outbox storage. One row per accepted update; the dispatcher
 //! claims due rows atomically so a crash can never lose or double-claim one.
-use std::collections::HashMap;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use sqlx::{
     Row,
@@ -85,6 +84,15 @@ pub struct IngressPrecheck {
     pub exists: bool,
     /// Current count of `pending` and `in_flight` rows for the bot.
     pub pending_total: i64,
+}
+
+/// Per-bot counts of `pending` and `dead` outbox rows fetched in a single query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxGaugeCounts {
+    /// Count of `pending` rows keyed by `bot_id`.
+    pub pending: HashMap<String, u64>,
+    /// Count of `dead` rows keyed by `bot_id`.
+    pub dead: HashMap<String, u64>,
 }
 
 /// SQLite-backed outbox storage. Clone is cheap: clones share the pool.
@@ -854,6 +862,36 @@ impl Store {
                 "in_flight" => entry.in_flight = n,
                 "delivered" => entry.delivered = n,
                 "dead" => entry.dead = n,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Pending and dead-lettered row counts per bot fetched in one SQLite query,
+    /// for the `telegateway.outbox.pending` / `telegateway.outbox.dead` gauges
+    /// and the optional Prometheus `/metrics` endpoint.
+    pub async fn gauge_counts(&self) -> Result<OutboxGaugeCounts, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT bot_id, status, COUNT(*) AS n
+             FROM outbox
+             WHERE status IN ('pending', 'dead')
+             GROUP BY bot_id, status",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut counts = OutboxGaugeCounts::default();
+        for row in rows {
+            let bot_id: String = row.get("bot_id");
+            let status: String = row.get("status");
+            let n = u64::try_from(row.get::<i64, _>("n")).unwrap_or(0);
+            match status.as_str() {
+                "pending" => {
+                    counts.pending.insert(bot_id, n);
+                }
+                "dead" => {
+                    counts.dead.insert(bot_id, n);
+                }
                 _ => {}
             }
         }

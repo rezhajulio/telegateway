@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Notify;
 
-use crate::config::BotConfig;
+use crate::{config::BotConfig, metrics::MetricsRegistry};
 
 use super::{BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis};
 
@@ -139,6 +139,7 @@ struct DispatcherInner {
     http: reqwest::Client,
     bot: BotConfig,
     bot_attrs: [opentelemetry::KeyValue; 1],
+    metrics: Option<Arc<MetricsRegistry>>,
     max_attempts: u32,
     poll_interval: Duration,
     notify: Arc<Notify>,
@@ -164,6 +165,7 @@ impl Dispatcher {
                 http,
                 bot,
                 bot_attrs,
+                metrics: None,
                 max_attempts,
                 poll_interval: poll_interval.max(Duration::from_millis(1)),
                 notify,
@@ -191,6 +193,14 @@ impl Dispatcher {
     /// Set bounded delivery concurrency. Clamped to at least 1.
     pub fn with_concurrency(mut self, n: usize) -> Self {
         self.concurrency = n.max(1);
+        self
+    }
+
+    /// Attach an in-process metrics registry for Prometheus scraping.
+    pub fn with_metrics_registry(mut self, registry: Arc<MetricsRegistry>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("Dispatcher::with_metrics_registry called before sharing")
+            .metrics = Some(registry);
         self
     }
 
@@ -396,11 +406,27 @@ impl DispatcherInner {
     }
 
     fn decide(&self) -> Decision {
-        self.lock_breaker().decide(Instant::now())
+        let decision = self.lock_breaker().decide(Instant::now());
+        let gauge_value = match decision {
+            Decision::Allow => 0,
+            Decision::Deny { .. } => 1,
+            Decision::Probe => 2,
+        };
+        if let Some(registry) = &self.metrics
+            && registry.set_breaker_state(&self.bot.id, gauge_value) != Some(gauge_value)
+        {
+            crate::otel::metrics()
+                .breaker_state
+                .record(gauge_value, &self.bot_attrs);
+        }
+        decision
     }
 
     fn record_breaker_state(&self) {
         let value = self.lock_breaker().gauge_value(Instant::now());
+        if let Some(registry) = &self.metrics {
+            registry.set_breaker_state(&self.bot.id, value);
+        }
         crate::otel::metrics()
             .breaker_state
             .record(value, &self.bot_attrs);
@@ -485,6 +511,9 @@ impl DispatcherInner {
         self.lock_breaker().on_failure(Instant::now());
         self.record_breaker_state();
         metrics.updates_failed.add(1, &self.bot_attrs);
+        if let Some(registry) = &self.metrics {
+            registry.inc_failed(&self.bot.id);
+        }
         let min_delay = match error {
             DeliveryError::Status {
                 status,
@@ -511,6 +540,9 @@ impl DispatcherInner {
             ),
             Ok(None) => {
                 metrics.updates_dead_lettered.add(1, &self.bot_attrs);
+                if let Some(registry) = &self.metrics {
+                    registry.inc_dead_lettered(&self.bot.id);
+                }
                 tracing::warn!(
                     bot_id = %self.bot.id,
                     update_id = row.update_id,
@@ -541,6 +573,9 @@ impl DispatcherInner {
                 self.lock_breaker().on_success();
                 self.record_breaker_state();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
+                if let Some(registry) = &self.metrics {
+                    registry.inc_delivered(&self.bot.id);
+                }
                 metrics
                     .delivery_latency_ms
                     .record(started.elapsed().as_millis() as f64, &self.bot_attrs);
@@ -558,6 +593,10 @@ impl DispatcherInner {
                     let err_str = error.to_string();
                     metrics.updates_failed.add(1, &self.bot_attrs);
                     metrics.updates_dead_lettered.add(1, &self.bot_attrs);
+                    if let Some(registry) = &self.metrics {
+                        registry.inc_failed(&self.bot.id);
+                        registry.inc_dead_lettered(&self.bot.id);
+                    }
                     if let Err(e) = self.store.mark_dead(row.id, &err_str).await {
                         tracing::error!(
                             bot_id = %self.bot.id,
@@ -628,6 +667,9 @@ impl DispatcherInner {
                 self.lock_breaker().on_success();
                 self.record_breaker_state();
                 metrics.updates_delivered.add(1, &self.bot_attrs);
+                if let Some(registry) = &self.metrics {
+                    registry.inc_delivered(&self.bot.id);
+                }
                 metrics
                     .delivery_latency_ms
                     .record(started.elapsed().as_millis() as f64, &self.bot_attrs);

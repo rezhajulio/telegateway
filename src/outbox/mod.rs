@@ -13,7 +13,8 @@ mod store;
 pub use breaker::{BreakerHandle, BreakerState, CircuitBreaker, Decision};
 pub use dispatch::{DeliveryError, Dispatcher, deliver_payload};
 pub use store::{
-    IngressPrecheck, InsertOutcome, OUTBOX_STATUSES, OutboxCounts, OutboxEntry, OutboxRow, Store,
+    IngressPrecheck, InsertOutcome, OUTBOX_STATUSES, OutboxCounts, OutboxEntry, OutboxGaugeCounts,
+    OutboxRow, Store,
 };
 
 /// Exponential backoff with jitter for a 1-based attempt number:

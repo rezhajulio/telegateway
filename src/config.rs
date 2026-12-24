@@ -295,7 +295,7 @@ impl<'de> Deserialize<'de> for AdminTlsConfig {
 }
 
 /// Admin API settings. The token guards `/outbox`, `/outbox/replay`,
-/// `/outbox/requeue`, and `/status`.
+/// `/outbox/requeue`, `/status`, and (when enabled) `/metrics`.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
@@ -312,6 +312,9 @@ pub struct AdminConfig {
     /// top-level `[tls]`, or `[admin.tls]` for a dedicated certificate and key.
     #[serde(default)]
     pub tls: Option<AdminTlsConfig>,
+    /// Expose a Prometheus `/metrics` scrape endpoint on the admin router.
+    #[serde(default)]
+    pub metrics: bool,
 }
 
 impl AdminConfig {
@@ -335,6 +338,7 @@ impl fmt::Debug for AdminConfig {
             .field("token", &"[REDACTED]")
             .field("listen", &self.listen)
             .field("tls", &self.tls)
+            .field("metrics", &self.metrics)
             .finish()
     }
 }
@@ -1516,5 +1520,42 @@ webhook_secret = "webhook-secret-value-12345"
                 "unexpected error for {label}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parses_admin_metrics_default_and_explicit() {
+        let default_text = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&default_text).unwrap();
+        assert!(
+            !cfg.admin.unwrap().metrics,
+            "admin.metrics defaults to false"
+        );
+
+        let enabled_text = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nmetrics = true\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&enabled_text).unwrap();
+        assert!(cfg.admin.unwrap().metrics);
+
+        let disabled_text = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nmetrics = false\n",
+            valid_toml()
+        );
+        let cfg = load_from_str(&disabled_text).unwrap();
+        assert!(!cfg.admin.unwrap().metrics);
+
+        let typo_text = format!(
+            "{}\n[admin]\ntoken = \"12345678901234567890123456789012\"\nmetric = true\n",
+            valid_toml()
+        );
+        let err = load_from_str(&typo_text).expect_err("unknown field in [admin] must fail");
+        assert!(
+            matches!(&err, ConfigError::Parse(e) if e.message().contains("unknown field `metric`")),
+            "unexpected error: {err}"
+        );
     }
 }

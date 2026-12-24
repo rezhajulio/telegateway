@@ -106,7 +106,8 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         Ok("in_flight_sweeper".to_owned())
     });
 
-    // Gauge task: refresh telegateway.outbox.pending, recording 0 for absent bots
+    // Gauge task: refresh telegateway.outbox.pending and telegateway.outbox.dead,
+    // recording 0 for absent bots
     let gauge_store = built.store.clone();
     let gauge_bots: Vec<(String, [opentelemetry::KeyValue; 1])> = cfg
         .bots
@@ -120,17 +121,18 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    match gauge_store.pending_counts().await {
+                    match gauge_store.gauge_counts().await {
                         Ok(counts) => {
                             let metrics = otel::metrics();
-                            let counts_map: std::collections::HashMap<_, _> = counts.into_iter().collect();
                             for (bot_id, attrs) in &gauge_bots {
-                                let n = counts_map.get(bot_id).copied().unwrap_or(0);
-                                metrics.outbox_pending.record(n as u64, attrs);
+                                let pending = counts.pending.get(bot_id).copied().unwrap_or(0);
+                                let dead = counts.dead.get(bot_id).copied().unwrap_or(0);
+                                metrics.outbox_pending.record(pending, attrs);
+                                metrics.outbox_dead.record(dead, attrs);
                             }
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "failed to fetch outbox pending counts");
+                            tracing::warn!(error = %e, "failed to fetch outbox gauge counts");
                         }
                     }
                 }

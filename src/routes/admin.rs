@@ -174,6 +174,7 @@ pub async fn replay(State(state): State<AppState>, body: Bytes) -> Response {
             if let Some(attrs) = state.bot_attrs(&bot.id) {
                 crate::otel::metrics().updates_replayed.add(1, attrs);
             }
+            state.metrics.inc_replayed(&bot.id);
             (
                 StatusCode::OK,
                 Json(ReplayResponse {
@@ -385,6 +386,30 @@ pub async fn status(State(state): State<AppState>) -> Response {
         .collect();
 
     (StatusCode::OK, Json(StatusResponse { bots })).into_response()
+}
+
+/// Prometheus text exposition endpoint (`GET /metrics`).
+///
+/// Assumes [`require_admin_auth`] middleware has already verified the bearer token.
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    match state.store.gauge_counts().await {
+        Ok(gauges) => {
+            let body = state.metrics.render_prometheus(&gauges);
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::metrics::PROMETHEUS_CONTENT_TYPE,
+                )],
+                body,
+            )
+                .into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to fetch outbox gauge counts");
+            (StatusCode::INTERNAL_SERVER_ERROR, "outbox unavailable").into_response()
+        }
+    }
 }
 
 /// Middleware enforcing admin bearer-token authentication before any
