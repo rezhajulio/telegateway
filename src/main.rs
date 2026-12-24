@@ -175,19 +175,49 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         .parse()
         .context("invalid `listen` address in config")?;
 
-    // Spawn SIGHUP reload task if TLS configured
-    let rustls_config = if let Some(tls) = &cfg.tls {
+    // Load TLS configurations for main and dedicated admin listeners.
+    let mut tls_reload_targets = Vec::new();
+    let main_rustls_config = if let Some(tls) = &cfg.tls {
         let r_cfg =
             axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
                 .await
                 .context("failed to load TLS certificate/key")?;
-        spawn_sighup_reload(
-            r_cfg.clone(),
-            tls.cert_path.clone(),
-            tls.key_path.clone(),
-            shutdown_rx.clone(),
-        );
+        tls_reload_targets.push(TlsReloadTarget {
+            label: "main",
+            rustls_config: r_cfg.clone(),
+            cert_path: tls.cert_path.clone(),
+            key_path: tls.key_path.clone(),
+        });
         Some(r_cfg)
+    } else {
+        None
+    };
+
+    let admin_rustls_config = if admin_router.is_some() {
+        match cfg.admin.as_ref().and_then(|a| a.tls.as_ref()) {
+            None => main_rustls_config.clone(),
+            Some(config::AdminTlsConfig::Inherit(false)) => None,
+            Some(config::AdminTlsConfig::Inherit(true)) => Some(
+                main_rustls_config
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("admin.tls = true requires top-level [tls]"))?,
+            ),
+            Some(config::AdminTlsConfig::Custom(tls)) => {
+                let r_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+                    &tls.cert_path,
+                    &tls.key_path,
+                )
+                .await
+                .context("failed to load admin TLS certificate/key")?;
+                tls_reload_targets.push(TlsReloadTarget {
+                    label: "admin",
+                    rustls_config: r_cfg.clone(),
+                    cert_path: tls.cert_path.clone(),
+                    key_path: tls.key_path.clone(),
+                });
+                Some(r_cfg)
+            }
+        }
     } else {
         None
     };
@@ -218,12 +248,14 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         None
     };
 
+    spawn_sighup_reload(tls_reload_targets, shutdown_rx.clone());
+
     // Spawn servers as tasks so `tokio::select!` does not drop them before
     // `shutdown_tx` triggers graceful drain.
     let mut main_server = Some(tokio::spawn(serve_router(
         main_listener,
         router,
-        rustls_config.clone(),
+        main_rustls_config,
         main_shutdown_rx,
         "main",
     )));
@@ -231,7 +263,7 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         tokio::spawn(serve_router(
             admin_listener,
             admin_r,
-            rustls_config,
+            admin_rustls_config,
             admin_shutdown_rx,
             "admin",
         ))
@@ -427,12 +459,18 @@ async fn serve_router(
     Ok(())
 }
 
-fn spawn_sighup_reload(
+#[cfg_attr(not(unix), allow(dead_code))]
+struct TlsReloadTarget {
+    label: &'static str,
     rustls_config: axum_server::tls_rustls::RustlsConfig,
     cert_path: String,
     key_path: String,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+}
+
+fn spawn_sighup_reload(targets: Vec<TlsReloadTarget>, mut shutdown_rx: watch::Receiver<bool>) {
+    if targets.is_empty() {
+        return;
+    }
     #[cfg(unix)]
     {
         tokio::spawn(async move {
@@ -452,13 +490,23 @@ fn spawn_sighup_reload(
                             break;
                         }
                         tracing::info!("received SIGHUP; reloading TLS certificate and key");
-                        match rustls_config
-                            .reload_from_pem_file(&cert_path, &key_path)
-                            .await
-                        {
-                            Ok(()) => tracing::info!("TLS certificate and key successfully reloaded"),
-                            Err(e) => {
-                                tracing::error!(error = %e, "failed to reload TLS cert/key; retaining old cert")
+                        for target in &targets {
+                            match target
+                                .rustls_config
+                                .reload_from_pem_file(&target.cert_path, &target.key_path)
+                                .await
+                            {
+                                Ok(()) => tracing::info!(
+                                    server = target.label,
+                                    "TLS certificate and key successfully reloaded"
+                                ),
+                                Err(e) => {
+                                    tracing::error!(
+                                        server = target.label,
+                                        error = %e,
+                                        "failed to reload TLS cert/key; retaining old cert"
+                                    )
+                                }
                             }
                         }
                     }
@@ -471,7 +519,7 @@ fn spawn_sighup_reload(
     }
     #[cfg(not(unix))]
     {
-        let _ = (rustls_config, cert_path, key_path, shutdown_rx);
+        let _ = (targets, shutdown_rx);
     }
 }
 

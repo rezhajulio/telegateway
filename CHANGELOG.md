@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Flexible TLS configuration for dedicated `admin.listen` listeners via
+  `admin.tls` (`AdminTlsConfig`): omit to inherit top-level `[tls]`, set
+  `admin.tls = false` for plain HTTP even when `[tls]` is enabled, set
+  `admin.tls = true` to require inheriting `[tls]`, or configure `[admin.tls]`
+  with dedicated `cert_path` and `key_path` (also reloaded on `SIGHUP`).
+- `Config::admin_tls` and `AdminConfig::resolve_tls` helpers, plus
+  `PartialEq`/`Eq` derives on `TlsConfig`.
+
+### Changed
+
+- **Breaking:** `AdminConfig` added a public `tls: Option<AdminTlsConfig>`
+  field; library callers constructing `AdminConfig` literally must supply it.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

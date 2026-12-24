@@ -107,6 +107,7 @@ in_flight_max_age_secs = 600 # an in-flight claim older than this is requeued
 # [admin]
 # token = "change-me-to-a-long-random-value-at-least-32-chars"
 # listen = "127.0.0.1:9090"    # optional separate listener for admin routes
+# tls = false                  # optional: false (plain HTTP), true (require [tls]), or [admin.tls] table
 [[bots]]
 id = "mediadownloadbot"
 downstream_url = "http://127.0.0.1:8081/webhook"
@@ -131,6 +132,7 @@ rate_limit_per_minute = 30
 | `circuit_breaker.max_cooldown_secs` | Cap for doubling cooldown (default `600`, must be `>= cooldown_secs`). |
 | `admin.token`                | Bearer token for `/outbox/*` (min 32 printable non-whitespace ASCII chars). Route absent when unset. |
 | `admin.listen`               | Optional separate address for admin API; absent from public listener when set. |
+| `admin.tls`                  | Optional TLS override for `admin.listen` (requires `admin.listen`). Omitted: inherit top-level `[tls]`; `false`: plain HTTP; `true`: require inheriting `[tls]`; `[admin.tls]` table with `cert_path` and `key_path`: dedicated certificate and key. |
 | `otel.endpoint`              | OTLP/HTTP collector base URL for traces and metrics. Export off when unset. |
 | `otel.service_name`          | `service.name` resource attribute (default `telegateway`).  |
 | `bots[].id`                  | Public id used in the webhook route. Must be unique.         |
@@ -171,11 +173,37 @@ cert_path = "/etc/telegateway/fullchain.pem"
 key_path = "/etc/telegateway/privkey.pem"
 ```
 
-With `[tls]` present, `listen` (and `admin.listen`, if configured) serves HTTPS
-instead of plain HTTP. Without it, the gateway speaks plain HTTP and expects
-TLS to be terminated upstream.
+With `[tls]` present, `listen` serves HTTPS instead of plain HTTP. Without it,
+the gateway speaks plain HTTP and expects TLS to be terminated upstream.
+
+When `admin.listen` is configured, it inherits top-level `[tls]` by default.
+To serve a local/private `admin.listen` over plain HTTP while `listen` uses
+HTTPS, set `tls = false` under `[admin]`; to use a dedicated certificate and
+key for `admin.listen` (with or without top-level `[tls]`), configure an
+`[admin.tls]` table with `cert_path` and `key_path`:
+
+```toml
+[admin]
+token = "change-me-to-a-long-random-value-at-least-32-chars"
+listen = "127.0.0.1:9090"
+tls = false # plain HTTP on admin.listen even when [tls] is enabled
+```
+
+Or with a dedicated certificate and key for `admin.listen`:
+
+```toml
+[admin]
+token = "change-me-to-a-long-random-value-at-least-32-chars"
+listen = "127.0.0.1:9090"
+
+[admin.tls]
+cert_path = "/etc/telegateway/admin-fullchain.pem"
+key_path = "/etc/telegateway/admin-privkey.pem"
+```
+
 Certificate issuance and renewal stay your job (certbot, Caddy, your CA);
-send `SIGHUP` to reload certificates without dropping connections.
+send `SIGHUP` to reload all configured TLS certificates (both `[tls]` and any
+custom `[admin.tls]`) without dropping connections.
 ## Install from source
 
 You need the [Rust toolchain](https://rustup.rs) (1.94+):

@@ -58,14 +58,21 @@ curl localhost:8080/readyz   # readiness: also checks the outbox database
 Guarded by the `[admin]` token as a bearer token (must be at least 32 printable
 non-whitespace ASCII characters). The routes are not registered at all when
 `[admin]` is absent. If `[admin] listen` is specified, these routes are served
-exclusively on that socket address and are absent from the public listener (note:
-when `[tls]` is enabled, `admin.listen` also serves HTTPS using the configured
-TLS certificate).
+exclusively on that socket address and are absent from the public listener.
+By default, `admin.listen` inherits top-level `[tls]`; set `admin.tls = false`
+to serve plain HTTP on `admin.listen` even when `[tls]` is enabled, set
+`admin.tls = true` to explicitly require top-level `[tls]`, or add an
+`[admin.tls]` table with `cert_path` and `key_path` for a dedicated TLS
+certificate and key.
 
 ```toml
 [admin]
 token = "change-me-to-a-long-random-value-at-least-32-chars"
 # listen = "127.0.0.1:9090"
+# tls = false
+# [admin.tls]
+# cert_path = "/etc/telegateway/admin-fullchain.pem"
+# key_path = "/etc/telegateway/admin-privkey.pem"
 ```
 
 ### List outbox rows

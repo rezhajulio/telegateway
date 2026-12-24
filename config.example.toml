@@ -29,6 +29,14 @@ listen = "127.0.0.1:8080"
 # Optional: serve admin routes on a separate socket address. When set, admin
 # routes are absent from the public listener. Must differ from `listen`.
 # listen = "127.0.0.1:9090"
+# Optional: override TLS for `admin.listen` (requires `admin.listen`).
+# When omitted, `admin.listen` inherits top-level `[tls]`. Set `tls = false`
+# for plain HTTP even when `[tls]` is enabled, or `tls = true` to require `[tls]`.
+# tls = false
+# Or provide a dedicated certificate and private key for `admin.listen`:
+# [admin.tls]
+# cert_path = "/etc/telegateway/admin-fullchain.pem"
+# key_path = "/etc/telegateway/admin-privkey.pem"
 # OpenTelemetry: export traces and metrics via OTLP/HTTP to a collector.
 # Without this section, nothing leaves the process. A dead collector only
 # drops telemetry; it never breaks the gateway.
