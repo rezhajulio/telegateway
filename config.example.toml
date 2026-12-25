@@ -23,9 +23,12 @@ listen = "127.0.0.1:8080"
 
 # Admin API: guards /outbox, /outbox/replay, /outbox/requeue, /status, and
 # optional /metrics routes. The routes are not registered without this section.
-# Token must be at least 32 printable non-whitespace ASCII characters.
+# Token must be at least 32 printable non-whitespace ASCII characters. Set
+# exactly one of `token`, `token_env`, or `token_file`.
 # [admin]
 # token = "change-me-to-a-long-random-value-at-least-32-chars"
+# token_env = "TELEGATEWAY_ADMIN_TOKEN"
+# token_file = "/run/secrets/admin_token"  # relative paths resolve from this file's directory
 # Optional: serve admin routes on a separate socket address. When set, admin
 # routes are absent from the public listener. Must differ from `listen`.
 # listen = "127.0.0.1:9090"
@@ -48,7 +51,8 @@ listen = "127.0.0.1:8080"
 # service_name = "telegateway"
 
 # Optional: register webhooks with Telegram on startup instead of calling
-# setWebhook by hand. Requires `public_url` and a `bot_token` per bot.
+# setWebhook by hand. Requires `public_url` and a bot token (`bot_token`,
+# `bot_token_env`, or `bot_token_file`) per bot.
 # public_url = "https://gateway.example.com"
 # auto_register = true
 
@@ -71,12 +75,18 @@ listen = "127.0.0.1:8080"
 [[bots]]
 # Public route: POST /webhooks/mediadownloadbot
 id = "mediadownloadbot"
-# Token from BotFather. Only needed for webhook registration.
+# Token from BotFather. Only needed for webhook registration. Set at most one
+# of `bot_token`, `bot_token_env`, or `bot_token_file`.
 # bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+# bot_token_env = "MEDIADOWNLOADBOT_TOKEN"
+# bot_token_file = "/run/secrets/mediadownloadbot_token"
 # Internal bot endpoint that receives the forwarded update.
 downstream_url = "http://127.0.0.1:8081/webhook"
 # Must match the secret passed to Telegram's setWebhook (1-256 chars, [A-Za-z0-9_-]).
+# Set exactly one of `webhook_secret`, `webhook_secret_env`, or `webhook_secret_file`.
 webhook_secret = "change_me_to_a_long_random_value"
+# webhook_secret_env = "MEDIADOWNLOADBOT_WEBHOOK_SECRET"
+# webhook_secret_file = "/run/secrets/mediadownloadbot_webhook_secret"
 # Token-bucket quota per chat, refilled every minute.
 rate_limit_per_minute = 30
 # Optional burst cap for the per-chat limiter (1..=rate_limit_per_minute). Defaults to rate_limit_per_minute.
@@ -91,8 +101,12 @@ rate_limit_per_minute = 30
 # max_pending = 5000
 # Optional unique per-bot shared secret for HMAC-SHA256 downstream signing (32-256 printable non-whitespace ASCII).
 # When set, outbound requests carry `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>`
-# over "{bot_id}.{timestamp}.{update_id}.{raw_body}".
+# over "{bot_id}.{timestamp}.{update_id}.{raw_body}". Set at most one of
+# `downstream_secret`, `downstream_secret_env`, or `downstream_secret_file`
+# (re-resolved on SIGHUP along with `webhook_secret_*`).
 # downstream_secret = "change_me_to_a_downstream_hmac_secret"
+# downstream_secret_env = "MEDIADOWNLOADBOT_DOWNSTREAM_SECRET"
+# downstream_secret_file = "/run/secrets/mediadownloadbot_downstream_secret"
 
 # [[bots]]
 # id = "second-bot"

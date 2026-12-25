@@ -185,9 +185,14 @@ state is an explicit `Arc<AppState>`.
 ## 8. Configuration
 
 TOML file, validated at startup; the process refuses to start on invalid
-config rather than serving with a half-loaded one. Secrets come from the file
-(or the environment via the operator's secret management); they never appear
-in logs or error responses.
+config rather than serving with a half-loaded one. Secrets (`bots[].webhook_secret`,
+optional `bots[].bot_token`, optional `bots[].downstream_secret`, and `admin.token`)
+can be supplied inline in the TOML file, read from environment variables (`*_env`),
+or read from secret files (`*_file`, capped at 16 KiB, trimming trailing `\r`/`\n`,
+and resolving relative paths against the config file's directory). Each secret's
+inline, `*_env`, and `*_file` keys are mutually exclusive; resolved values pass
+through the same validation rules and never appear in logs, debug formatting, or
+error messages.
 
 On Unix, a unified `SIGHUP` handler runs unconditionally (whether or not
 `[tls]` is enabled) to hot-reload `--config` in place without dropping active
@@ -197,7 +202,10 @@ connections or in-flight deliveries:
   `delivery_timeout_secs`, `max_pending`, `rate_limit_per_minute`,
   `rate_limit_burst`, `global_rate_limit_per_minute`, and `[ingress]` source-IP
   allowlist settings are updated live with concurrent reloads serialized by a
-  reload mutex. `bots` and `ingress` are swapped together as a single
+  reload mutex. Because `reload_from_path` reloads through `config::load`,
+  rotated `*_file` and `*_env` secret sources (`webhook_secret_*` and
+  `downstream_secret_*`) are re-resolved on every `SIGHUP`. `bots` and `ingress`
+  are swapped together as a single
   `Arc<RuntimeSnapshot>` inside `Arc<RwLock<Arc<RuntimeSnapshot>>>` shared
   across handlers and `Dispatcher` tasks; an in-flight request that already
   passed `require_allowed_ip` middleware before the swap may read the post-swap
