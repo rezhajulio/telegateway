@@ -280,3 +280,82 @@ async fn rejects_missing_bot_token() {
     .unwrap_err();
     assert!(matches!(err, RegisterError::Refused(_)));
 }
+
+#[tokio::test]
+async fn register_all_with_report_preserves_order_and_counts() {
+    use telegateway::register::{BotRegisterStatus, register_all_with_report_and_delay};
+
+    let router = Router::new().route(
+        "/bot{token}/setWebhook",
+        post(move |Path(token): Path<String>| async move {
+            let ok = token == "GOOD_TOKEN";
+            Json(serde_json::json!({
+                "ok": ok,
+                "result": ok,
+                "description": if ok { "Webhook was set" } else { "Unauthorized" },
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let config = Config {
+        listen: "127.0.0.1:0".to_owned(),
+        public_url: Some("https://gw.example.com".to_owned()),
+        auto_register: false,
+        bots: vec![
+            BotConfig {
+                id: "first-ok".to_owned(),
+                bot_token: Some("GOOD_TOKEN".to_owned()),
+                ..test_bot()
+            },
+            BotConfig {
+                id: "second-skip".to_owned(),
+                bot_token: None,
+                ..test_bot()
+            },
+            BotConfig {
+                id: "third-fail".to_owned(),
+                bot_token: Some("BAD_TOKEN".to_owned()),
+                ..test_bot()
+            },
+        ],
+        tls: None,
+        outbox: Default::default(),
+        circuit_breaker: Default::default(),
+        admin: None,
+        otel: None,
+        ingress: Default::default(),
+    };
+
+    let report = register_all_with_report_and_delay(
+        &config,
+        "https://gw.example.com",
+        &base,
+        Duration::from_millis(1),
+    )
+    .await;
+
+    assert_eq!(report.registered_count(), 1);
+    assert_eq!(report.skipped_count(), 1);
+    assert_eq!(report.failed_count(), 1);
+    assert!(report.has_failures());
+    assert_eq!(report.outcomes.len(), 3);
+    assert_eq!(report.outcomes[0].bot_id, "first-ok");
+    assert!(matches!(
+        &report.outcomes[0].status,
+        BotRegisterStatus::Registered { webhook_url }
+            if webhook_url == "https://gw.example.com/webhooks/first-ok"
+    ));
+    assert_eq!(report.outcomes[1].bot_id, "second-skip");
+    assert!(matches!(
+        report.outcomes[1].status,
+        BotRegisterStatus::Skipped
+    ));
+    assert_eq!(report.outcomes[2].bot_id, "third-fail");
+    assert!(matches!(
+        &report.outcomes[2].status,
+        BotRegisterStatus::Failed(msg) if msg.contains("Unauthorized")
+    ));
+}

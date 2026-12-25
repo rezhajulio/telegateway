@@ -202,6 +202,208 @@ pub async fn register_all_with_delay(config: &Config, api_base: &str, base_delay
     while set.join_next().await.is_some() {}
 }
 
+/// Outcome status for a single bot's webhook registration.
+#[derive(Debug)]
+pub enum BotRegisterStatus {
+    /// Webhook was registered with Telegram at the given public webhook URL.
+    Registered {
+        /// Public webhook URL registered with Telegram.
+        webhook_url: String,
+    },
+    /// Bot has no `bot_token` configured and was skipped.
+    Skipped,
+    /// Webhook registration failed after any applicable retries, or its task
+    /// terminated abnormally.
+    Failed(String),
+}
+
+/// Per-bot outcome produced by [`register_all_with_report`].
+#[derive(Debug)]
+pub struct BotRegisterOutcome {
+    /// Bot identifier from configuration.
+    pub bot_id: String,
+    /// Registration result for this bot.
+    pub status: BotRegisterStatus,
+}
+
+/// Aggregate report from registering every configured bot.
+#[derive(Debug)]
+pub struct RegisterReport {
+    /// Per-bot outcomes in the order bots appear in configuration.
+    pub outcomes: Vec<BotRegisterOutcome>,
+}
+
+impl RegisterReport {
+    /// Count of bots successfully registered.
+    pub fn registered_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| matches!(o.status, BotRegisterStatus::Registered { .. }))
+            .count()
+    }
+
+    /// Count of bots skipped because they lack a `bot_token`.
+    pub fn skipped_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| matches!(o.status, BotRegisterStatus::Skipped))
+            .count()
+    }
+
+    /// Count of bots whose registration failed.
+    pub fn failed_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| matches!(o.status, BotRegisterStatus::Failed(_)))
+            .count()
+    }
+
+    /// Returns `true` if any bot failed registration.
+    pub fn has_failures(&self) -> bool {
+        self.failed_count() > 0
+    }
+}
+
+/// Drain a `JoinSet` of per-bot registration tasks into `indexed`, turning any
+/// panicked/cancelled task into a [`BotRegisterStatus::Failed`] entry via
+/// `task_meta` and guaranteeing every bot slot is populated.
+async fn collect_registration_outcomes(
+    mut set: tokio::task::JoinSet<(usize, BotRegisterOutcome)>,
+    task_meta: &std::collections::HashMap<tokio::task::Id, (usize, String)>,
+    bots: &[BotConfig],
+    mut indexed: Vec<Option<BotRegisterOutcome>>,
+) -> RegisterReport {
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok((idx, outcome)) => {
+                indexed[idx] = Some(outcome);
+            }
+            Err(join_err) => {
+                let task_id = join_err.id();
+                if let Some((idx, bot_id)) = task_meta.get(&task_id) {
+                    tracing::error!(
+                        bot_id = %bot_id,
+                        error = %join_err,
+                        "webhook registration task panicked"
+                    );
+                    indexed[*idx] = Some(BotRegisterOutcome {
+                        bot_id: bot_id.clone(),
+                        status: BotRegisterStatus::Failed(format!(
+                            "registration task panicked: {join_err}"
+                        )),
+                    });
+                } else {
+                    tracing::error!(
+                        task_id = %task_id,
+                        error = %join_err,
+                        "unknown webhook registration task panicked"
+                    );
+                }
+            }
+        }
+    }
+
+    let outcomes = indexed
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                let bot_id = bots[idx].id.clone();
+                tracing::error!(
+                    bot_id = %bot_id,
+                    "webhook registration task ended without recording an outcome"
+                );
+                BotRegisterOutcome {
+                    bot_id,
+                    status: BotRegisterStatus::Failed(
+                        "registration task did not produce an outcome".to_owned(),
+                    ),
+                }
+            })
+        })
+        .collect();
+    RegisterReport { outcomes }
+}
+
+/// Internal implementation of [`register_all_with_report`] taking an injectable
+/// base delay.
+#[doc(hidden)]
+pub async fn register_all_with_report_and_delay(
+    config: &Config,
+    public_url: &str,
+    api_base: &str,
+    base_delay: Duration,
+) -> RegisterReport {
+    let client = default_client();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    let mut task_meta: std::collections::HashMap<tokio::task::Id, (usize, String)> =
+        std::collections::HashMap::new();
+    let mut indexed: Vec<Option<BotRegisterOutcome>> =
+        (0..config.bots.len()).map(|_| None).collect();
+
+    for (idx, bot) in config.bots.iter().enumerate() {
+        if bot.bot_token.as_deref().is_none_or(str::is_empty) {
+            indexed[idx] = Some(BotRegisterOutcome {
+                bot_id: bot.id.clone(),
+                status: BotRegisterStatus::Skipped,
+            });
+            continue;
+        }
+        let client = client.clone();
+        let api_base = api_base.to_owned();
+        let bot = bot.clone();
+        let bot_id_for_meta = bot.id.clone();
+        let public_url = public_url.to_owned();
+        let sem = std::sync::Arc::clone(&sem);
+        let handle = set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (
+                    idx,
+                    BotRegisterOutcome {
+                        bot_id: bot.id,
+                        status: BotRegisterStatus::Failed(
+                            "registration semaphore closed".to_owned(),
+                        ),
+                    },
+                );
+            };
+            let status =
+                match register_bot_with_backoff(&client, &api_base, &bot, &public_url, base_delay)
+                    .await
+                {
+                    Ok(()) => BotRegisterStatus::Registered {
+                        webhook_url: webhook_url(&public_url, &bot.id),
+                    },
+                    Err(err) => BotRegisterStatus::Failed(err.to_string()),
+                };
+            (
+                idx,
+                BotRegisterOutcome {
+                    bot_id: bot.id,
+                    status,
+                },
+            )
+        });
+        task_meta.insert(handle.id(), (idx, bot_id_for_meta));
+    }
+
+    collect_registration_outcomes(set, &task_meta, &config.bots, indexed).await
+}
+
+/// Register every bot that has a `bot_token` using bounded concurrency and
+/// return a per-bot [`RegisterReport`] preserving configuration order.
+///
+/// Requires `public_url` to be supplied directly so one-shot CLI registration
+/// works even when `config.auto_register` is `false`.
+pub async fn register_all_with_report(
+    config: &Config,
+    public_url: &str,
+    api_base: &str,
+) -> RegisterReport {
+    register_all_with_report_and_delay(config, public_url, api_base, Duration::from_secs(2)).await
+}
+
 /// Register every bot that has a token. Failures are logged, never fatal:
 /// Telegram being unreachable must not take down the gateway.
 pub async fn register_all(config: &Config, api_base: &str) {
@@ -372,5 +574,102 @@ mod tests {
         )
         .await;
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn collect_registration_outcomes_records_panicked_task_as_failed() {
+        let bots = vec![
+            BotConfig {
+                id: "ok-bot".to_owned(),
+                bot_token: Some("t1".to_owned()),
+                downstream_url: "http://127.0.0.1:8081/webhook".to_owned(),
+                webhook_secret: "secret".to_owned(),
+                rate_limit_per_minute: 30,
+                allowed_updates: None,
+                rate_limit_burst: None,
+                global_rate_limit_per_minute: None,
+                delivery_timeout_secs: None,
+                delivery_concurrency: None,
+                max_pending: None,
+                downstream_secret: None,
+            },
+            BotConfig {
+                id: "panic-bot".to_owned(),
+                bot_token: Some("t2".to_owned()),
+                downstream_url: "http://127.0.0.1:8082/webhook".to_owned(),
+                webhook_secret: "secret".to_owned(),
+                rate_limit_per_minute: 30,
+                allowed_updates: None,
+                rate_limit_burst: None,
+                global_rate_limit_per_minute: None,
+                delivery_timeout_secs: None,
+                delivery_concurrency: None,
+                max_pending: None,
+                downstream_secret: None,
+            },
+            BotConfig {
+                id: "missing-bot".to_owned(),
+                bot_token: Some("t3".to_owned()),
+                downstream_url: "http://127.0.0.1:8083/webhook".to_owned(),
+                webhook_secret: "secret".to_owned(),
+                rate_limit_per_minute: 30,
+                allowed_updates: None,
+                rate_limit_burst: None,
+                global_rate_limit_per_minute: None,
+                delivery_timeout_secs: None,
+                delivery_concurrency: None,
+                max_pending: None,
+                downstream_secret: None,
+            },
+        ];
+
+        let mut set: tokio::task::JoinSet<(usize, BotRegisterOutcome)> =
+            tokio::task::JoinSet::new();
+        let mut task_meta = std::collections::HashMap::new();
+
+        let h0 = set.spawn(async move {
+            (
+                0usize,
+                BotRegisterOutcome {
+                    bot_id: "ok-bot".to_owned(),
+                    status: BotRegisterStatus::Registered {
+                        webhook_url: "https://gw.example.com/webhooks/ok-bot".to_owned(),
+                    },
+                },
+            )
+        });
+        task_meta.insert(h0.id(), (0, "ok-bot".to_owned()));
+
+        let h1 = set.spawn(async move {
+            panic!("boom inside registration task");
+        });
+        task_meta.insert(h1.id(), (1, "panic-bot".to_owned()));
+
+        // Intentionally omit spawning a task for index 2 to exercise the missing-slot invariant guard.
+        let indexed = vec![None, None, None];
+        let report = collect_registration_outcomes(set, &task_meta, &bots, indexed).await;
+
+        assert_eq!(report.outcomes.len(), 3);
+        assert_eq!(report.registered_count(), 1);
+        assert_eq!(report.failed_count(), 2);
+        assert!(report.has_failures());
+
+        assert_eq!(report.outcomes[0].bot_id, "ok-bot");
+        assert!(matches!(
+            report.outcomes[0].status,
+            BotRegisterStatus::Registered { .. }
+        ));
+
+        assert_eq!(report.outcomes[1].bot_id, "panic-bot");
+        assert!(matches!(
+            &report.outcomes[1].status,
+            BotRegisterStatus::Failed(msg) if msg.contains("registration task panicked")
+        ));
+
+        assert_eq!(report.outcomes[2].bot_id, "missing-bot");
+        assert!(matches!(
+            &report.outcomes[2].status,
+            BotRegisterStatus::Failed(msg) if msg.contains("did not produce an outcome")
+        ));
     }
 }

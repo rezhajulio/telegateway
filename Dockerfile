@@ -34,7 +34,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin telegateway \
     && mkdir -p /data \
@@ -46,8 +46,10 @@ USER telegateway
 WORKDIR /data
 EXPOSE 8080
 
-# Assumes default listen port 8080 and plain HTTP (override/disable for TLS).
-HEALTHCHECK CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+ENV TELEGATEWAY_CONFIG=/data/config.toml
+
+# Probes /healthz using the listen address and HTTP/HTTPS scheme from TELEGATEWAY_CONFIG.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD ["telegateway", "healthcheck"]
 
 ENTRYPOINT ["telegateway"]
-CMD ["--config", "/data/config.toml"]
