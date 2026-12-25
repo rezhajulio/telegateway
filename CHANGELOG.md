@@ -90,6 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BreakerHandle::reset`, `AdmissionPolicy::update_bot_limits`,
   `Dispatcher::new_with_shared_runtime`, and
   `routes::webhook::require_allowed_ip`.
+- Support resolving configuration secrets from environment variables (`*_env`) or
+  secret files (`*_file`) in addition to inline strings for
+  `bots[].webhook_secret`, `bots[].bot_token`, `bots[].downstream_secret`, and
+  `admin.token` (trailing `\r`/`\n` trimmed for secret files; `*_env` values
+  used verbatim; secret files bounded to 16 KiB; relative paths resolved against
+  the config file's parent directory; inline/`*_env`/`*_file` sources are
+  mutually exclusive; `SIGHUP` hot-reload re-resolves rotated `*_file` and
+  `*_env` secrets).
 
 ### Changed
 
@@ -128,6 +136,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Main and admin HTTP/HTTPS listeners in the `telegateway` binary now serve
   with `into_make_service_with_connect_info::<SocketAddr>()` so peer addresses
   are available to the ingress IP allowlist.
+- Missing `bots[].webhook_secret` now returns `ConfigError::Validation` instead
+  of `ConfigError::Parse` (so the error reports all three valid source keys),
+  and `config::load_from_str` now resolves `*_env` and `*_file` secret sources.
 
 ## [0.3.0] - 2026-12-24
 

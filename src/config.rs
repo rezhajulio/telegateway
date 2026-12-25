@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! TOML configuration: parsing, defaults, and validation.
 use std::collections::HashSet;
+use std::env::VarError;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -60,12 +61,18 @@ pub struct BotConfig {
     /// Public identifier used in the webhook route: `POST /webhooks/:id`.
     pub id: String,
     /// Bot token from BotFather. Only needed for webhook registration;
-    /// bots without one are skipped by `auto_register`.
+    /// bots without one are skipped by `auto_register`. In TOML configs
+    /// loaded via [`load`] or [`load_from_str`], this may be set inline via
+    /// `bot_token`, from an environment variable via `bot_token_env`, or from
+    /// a file via `bot_token_file`.
     #[serde(default)]
     pub bot_token: Option<String>,
     /// Internal HTTP endpoint the update is forwarded to.
     pub downstream_url: String,
-    /// Value of Telegram's `X-Telegram-Bot-Api-Secret-Token` header.
+    /// Value of Telegram's `X-Telegram-Bot-Api-Secret-Token` header. In TOML
+    /// configs loaded via [`load`] or [`load_from_str`], this may be set
+    /// inline via `webhook_secret`, from an environment variable via
+    /// `webhook_secret_env`, or from a file via `webhook_secret_file`.
     pub webhook_secret: String,
     /// Token-bucket quota, per chat, refilled every minute.
     #[serde(default = "default_rate_limit")]
@@ -97,6 +104,9 @@ pub struct BotConfig {
     /// Optional shared secret used to sign outbound downstream requests with
     /// `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>`
     /// HMAC-SHA256 headers (32-256 printable non-whitespace ASCII characters).
+    /// In TOML configs loaded via [`load`] or [`load_from_str`], this may be
+    /// set inline via `downstream_secret`, from an environment variable via
+    /// `downstream_secret_env`, or from a file via `downstream_secret_file`.
     #[serde(default)]
     pub downstream_secret: Option<String>,
 }
@@ -342,7 +352,10 @@ impl<'de> Deserialize<'de> for AdminTlsConfig {
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
-    /// Bearer token checked against the `Authorization` header.
+    /// Bearer token checked against the `Authorization` header. In TOML configs
+    /// loaded via [`load`] or [`load_from_str`], this may be set inline via
+    /// `token`, from an environment variable via `token_env`, or from a file
+    /// via `token_file`.
     pub token: String,
     /// Separate listen address for the admin API. When unset, admin routes
     /// share the main `listen` address.
@@ -443,6 +456,415 @@ pub struct IngressConfig {
     pub proxy_header: ProxyHeader,
 }
 
+/// Intermediate TOML representation allowing secrets to be specified inline,
+/// via environment variables (`*_env`), or via files (`*_file`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_listen")]
+    listen: String,
+    #[serde(default)]
+    bots: Vec<RawBotConfig>,
+    #[serde(default)]
+    public_url: Option<String>,
+    #[serde(default)]
+    auto_register: bool,
+    #[serde(default)]
+    tls: Option<TlsConfig>,
+    #[serde(default)]
+    outbox: OutboxConfig,
+    #[serde(default)]
+    circuit_breaker: CircuitBreakerConfig,
+    #[serde(default)]
+    admin: Option<RawAdminConfig>,
+    #[serde(default)]
+    otel: Option<OtelConfig>,
+    #[serde(default)]
+    ingress: IngressConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBotConfig {
+    id: String,
+    #[serde(default)]
+    bot_token: Option<String>,
+    #[serde(default)]
+    bot_token_env: Option<String>,
+    #[serde(default)]
+    bot_token_file: Option<String>,
+    downstream_url: String,
+    #[serde(default)]
+    webhook_secret: Option<String>,
+    #[serde(default)]
+    webhook_secret_env: Option<String>,
+    #[serde(default)]
+    webhook_secret_file: Option<String>,
+    #[serde(default = "default_rate_limit")]
+    rate_limit_per_minute: u32,
+    #[serde(default)]
+    allowed_updates: Option<Vec<String>>,
+    #[serde(default)]
+    rate_limit_burst: Option<u32>,
+    #[serde(default)]
+    global_rate_limit_per_minute: Option<u32>,
+    #[serde(default)]
+    delivery_timeout_secs: Option<u64>,
+    #[serde(default)]
+    delivery_concurrency: Option<usize>,
+    #[serde(default)]
+    max_pending: Option<u64>,
+    #[serde(default)]
+    downstream_secret: Option<String>,
+    #[serde(default)]
+    downstream_secret_env: Option<String>,
+    #[serde(default)]
+    downstream_secret_file: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdminConfig {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<String>,
+    #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
+    tls: Option<AdminTlsConfig>,
+    #[serde(default)]
+    metrics: bool,
+}
+
+/// Upper bound on secret files read via `*_file` options (16 KiB).
+const MAX_SECRET_FILE_BYTES: u64 = 16 * 1024;
+
+struct SecretSpec<'a> {
+    prefix: &'a str,
+    inline_key: &'static str,
+    env_key: &'static str,
+    file_key: &'static str,
+}
+
+struct BotSecretKeys {
+    webhook_secret: &'static str,
+    bot_token: &'static str,
+    downstream_secret: &'static str,
+}
+
+struct SecretSources {
+    bots: Vec<BotSecretKeys>,
+    admin_token: &'static str,
+}
+
+impl Default for SecretSources {
+    fn default() -> Self {
+        Self {
+            bots: Vec::new(),
+            admin_token: "admin.token",
+        }
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn read_secret_file(spec: &SecretSpec<'_>, path: &Path) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|e| {
+        ConfigError::Validation(format!(
+            "{}`{}`: cannot read secret file `{}`: {e}",
+            spec.prefix,
+            spec.file_key,
+            path.display()
+        ))
+    })?;
+
+    // Cap the read with `Read::take` rather than `metadata().len()` so
+    // special files like `/dev/zero` (which report length 0) cannot hang
+    // or exhaust memory.
+    let mut bytes = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            ConfigError::Validation(format!(
+                "{}`{}`: cannot read secret file `{}`: {e}",
+                spec.prefix,
+                spec.file_key,
+                path.display()
+            ))
+        })?;
+
+    if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(ConfigError::Validation(format!(
+            "{}`{}`: secret file `{}` exceeds maximum size of {MAX_SECRET_FILE_BYTES} bytes",
+            spec.prefix,
+            spec.file_key,
+            path.display()
+        )));
+    }
+
+    String::from_utf8(bytes).map_err(|_| {
+        ConfigError::Validation(format!(
+            "{}`{}`: secret file `{}` is not valid UTF-8",
+            spec.prefix,
+            spec.file_key,
+            path.display()
+        ))
+    })
+}
+
+fn resolve_optional_secret<F>(
+    spec: &SecretSpec<'_>,
+    inline: Option<String>,
+    env_var: Option<String>,
+    file_path: Option<String>,
+    base_dir: Option<&Path>,
+    env_lookup: &F,
+) -> Result<Option<(String, &'static str)>, ConfigError>
+where
+    F: Fn(&str) -> Result<String, VarError>,
+{
+    let set_keys: Vec<&str> = [
+        inline.as_ref().map(|_| spec.inline_key),
+        env_var.as_ref().map(|_| spec.env_key),
+        file_path.as_ref().map(|_| spec.file_key),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if set_keys.len() > 1 {
+        let provided = set_keys
+            .into_iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ConfigError::Validation(format!(
+            "{}specify at most one of `{}`, `{}`, or `{}` (got {provided})",
+            spec.prefix, spec.inline_key, spec.env_key, spec.file_key
+        )));
+    }
+
+    if let Some(value) = inline {
+        return Ok(Some((value, spec.inline_key)));
+    }
+
+    if let Some(var_name) = env_var {
+        if var_name.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{}`{}` must not be empty",
+                spec.prefix, spec.env_key
+            )));
+        }
+        if !is_valid_env_var_name(&var_name) {
+            return Err(ConfigError::Validation(format!(
+                "{}`{}` must be a valid environment variable name matching [A-Za-z_][A-Za-z0-9_]*",
+                spec.prefix, spec.env_key
+            )));
+        }
+        return match env_lookup(&var_name) {
+            Ok(value) => Ok(Some((value, spec.env_key))),
+            Err(VarError::NotPresent) => Err(ConfigError::Validation(format!(
+                "{}`{}`: environment variable `{var_name}` is not set",
+                spec.prefix, spec.env_key
+            ))),
+            Err(VarError::NotUnicode(_)) => Err(ConfigError::Validation(format!(
+                "{}`{}`: environment variable `{var_name}` is not valid UTF-8",
+                spec.prefix, spec.env_key
+            ))),
+        };
+    }
+
+    if let Some(raw_path) = file_path {
+        if raw_path.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{}`{}` must not be empty",
+                spec.prefix, spec.file_key
+            )));
+        }
+        if raw_path != raw_path.trim() {
+            return Err(ConfigError::Validation(format!(
+                "{}`{}` must not have leading or trailing whitespace",
+                spec.prefix, spec.file_key
+            )));
+        }
+        let path = Path::new(&raw_path);
+        let resolved_path = if path.is_relative() {
+            match base_dir {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
+                _ => path.to_path_buf(),
+            }
+        } else {
+            path.to_path_buf()
+        };
+        let content = read_secret_file(spec, &resolved_path)?;
+        return Ok(Some((
+            content.trim_end_matches(['\r', '\n']).to_owned(),
+            spec.file_key,
+        )));
+    }
+
+    Ok(None)
+}
+
+fn resolve_required_secret<F>(
+    spec: &SecretSpec<'_>,
+    inline: Option<String>,
+    env_var: Option<String>,
+    file_path: Option<String>,
+    base_dir: Option<&Path>,
+    env_lookup: &F,
+) -> Result<(String, &'static str), ConfigError>
+where
+    F: Fn(&str) -> Result<String, VarError>,
+{
+    resolve_optional_secret(spec, inline, env_var, file_path, base_dir, env_lookup)?.ok_or_else(
+        || {
+            ConfigError::Validation(format!(
+                "{}one of `{}`, `{}`, or `{}` is required",
+                spec.prefix, spec.inline_key, spec.env_key, spec.file_key
+            ))
+        },
+    )
+}
+
+fn resolve_config<F>(
+    raw: RawConfig,
+    base_dir: Option<&Path>,
+    env_lookup: &F,
+) -> Result<(Config, SecretSources), ConfigError>
+where
+    F: Fn(&str) -> Result<String, VarError>,
+{
+    let mut bots = Vec::with_capacity(raw.bots.len());
+    let mut bot_sources = Vec::with_capacity(raw.bots.len());
+    for bot in raw.bots {
+        let prefix = format!("bot `{}`: ", bot.id);
+        let (webhook_secret, webhook_secret_key) = resolve_required_secret(
+            &SecretSpec {
+                prefix: &prefix,
+                inline_key: "webhook_secret",
+                env_key: "webhook_secret_env",
+                file_key: "webhook_secret_file",
+            },
+            bot.webhook_secret,
+            bot.webhook_secret_env,
+            bot.webhook_secret_file,
+            base_dir,
+            env_lookup,
+        )?;
+        let (bot_token, bot_token_key) = match resolve_optional_secret(
+            &SecretSpec {
+                prefix: &prefix,
+                inline_key: "bot_token",
+                env_key: "bot_token_env",
+                file_key: "bot_token_file",
+            },
+            bot.bot_token,
+            bot.bot_token_env,
+            bot.bot_token_file,
+            base_dir,
+            env_lookup,
+        )? {
+            Some((value, key)) => (Some(value), key),
+            None => (None, "bot_token"),
+        };
+        let (downstream_secret, downstream_secret_key) = match resolve_optional_secret(
+            &SecretSpec {
+                prefix: &prefix,
+                inline_key: "downstream_secret",
+                env_key: "downstream_secret_env",
+                file_key: "downstream_secret_file",
+            },
+            bot.downstream_secret,
+            bot.downstream_secret_env,
+            bot.downstream_secret_file,
+            base_dir,
+            env_lookup,
+        )? {
+            Some((value, key)) => (Some(value), key),
+            None => (None, "downstream_secret"),
+        };
+        bots.push(BotConfig {
+            id: bot.id,
+            bot_token,
+            downstream_url: bot.downstream_url,
+            webhook_secret,
+            rate_limit_per_minute: bot.rate_limit_per_minute,
+            allowed_updates: bot.allowed_updates,
+            rate_limit_burst: bot.rate_limit_burst,
+            global_rate_limit_per_minute: bot.global_rate_limit_per_minute,
+            delivery_timeout_secs: bot.delivery_timeout_secs,
+            delivery_concurrency: bot.delivery_concurrency,
+            max_pending: bot.max_pending,
+            downstream_secret,
+        });
+        bot_sources.push(BotSecretKeys {
+            webhook_secret: webhook_secret_key,
+            bot_token: bot_token_key,
+            downstream_secret: downstream_secret_key,
+        });
+    }
+
+    let (admin, admin_token_key) = match raw.admin {
+        Some(raw_admin) => {
+            let (token, key) = resolve_required_secret(
+                &SecretSpec {
+                    prefix: "",
+                    inline_key: "admin.token",
+                    env_key: "admin.token_env",
+                    file_key: "admin.token_file",
+                },
+                raw_admin.token,
+                raw_admin.token_env,
+                raw_admin.token_file,
+                base_dir,
+                env_lookup,
+            )?;
+            (
+                Some(AdminConfig {
+                    token,
+                    listen: raw_admin.listen,
+                    tls: raw_admin.tls,
+                    metrics: raw_admin.metrics,
+                }),
+                key,
+            )
+        }
+        None => (None, "admin.token"),
+    };
+
+    Ok((
+        Config {
+            listen: raw.listen,
+            bots,
+            public_url: raw.public_url,
+            auto_register: raw.auto_register,
+            tls: raw.tls,
+            outbox: raw.outbox,
+            circuit_breaker: raw.circuit_breaker,
+            admin,
+            otel: raw.otel,
+            ingress: raw.ingress,
+        },
+        SecretSources {
+            bots: bot_sources,
+            admin_token: admin_token_key,
+        },
+    ))
+}
+
 /// Everything that can go wrong while loading configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -493,21 +915,45 @@ fn sanitize_toml_error_message(msg: &str) -> String {
     msg.to_owned()
 }
 
-/// Load and validate the configuration file.
+/// Load, resolve secrets in, and validate the configuration file.
+///
+/// Relative `*_file` secret paths are resolved relative to the configuration
+/// file's parent directory (or the current working directory if the path has
+/// no parent).
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text = std::fs::read_to_string(path)?;
-    load_from_str(&text)
+    let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    load_from_str_with(&text, base_dir, |key| std::env::var(key))
 }
 
-/// Parse and validate configuration from a TOML string.
+/// Parse, resolve secrets in, and validate configuration from a TOML string.
+///
+/// Relative `*_file` secret paths are resolved relative to the current working
+/// directory.
 pub fn load_from_str(text: &str) -> Result<Config, ConfigError> {
-    let config: Config = toml::from_str(text)?;
-    validate(&config)?;
+    load_from_str_with(text, None, |key| std::env::var(key))
+}
+
+fn load_from_str_with<F>(
+    text: &str,
+    base_dir: Option<&Path>,
+    env_lookup: F,
+) -> Result<Config, ConfigError>
+where
+    F: Fn(&str) -> Result<String, VarError>,
+{
+    let raw: RawConfig = toml::from_str(text)?;
+    let (config, sources) = resolve_config(raw, base_dir, &env_lookup)?;
+    validate_with_sources(&config, &sources)?;
     Ok(config)
 }
 
 /// Validate a parsed [`Config`].
 pub fn validate(config: &Config) -> Result<(), ConfigError> {
+    validate_with_sources(config, &SecretSources::default())
+}
+
+fn validate_with_sources(config: &Config, sources: &SecretSources) -> Result<(), ConfigError> {
     let top_addr = config.listen.parse::<SocketAddr>().map_err(|e| {
         ConfigError::Validation(format!("`listen` is not a valid socket address: {e}"))
     })?;
@@ -519,7 +965,12 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     let mut ids = HashSet::new();
-    for bot in &config.bots {
+    for (idx, bot) in config.bots.iter().enumerate() {
+        let bot_keys = sources.bots.get(idx);
+        let webhook_secret_key = bot_keys.map_or("webhook_secret", |k| k.webhook_secret);
+        let bot_token_key = bot_keys.map_or("bot_token", |k| k.bot_token);
+        let downstream_secret_key = bot_keys.map_or("downstream_secret", |k| k.downstream_secret);
+
         if !is_valid_bot_id(&bot.id) {
             return Err(ConfigError::Validation(format!(
                 "bot `{}`: `id` must contain 1-64 characters matching [A-Za-z0-9_-]",
@@ -546,7 +997,7 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
         }
         if !is_valid_webhook_secret(&bot.webhook_secret) {
             return Err(ConfigError::Validation(format!(
-                "bot `{}`: `webhook_secret` must contain 1-256 characters matching [A-Za-z0-9_-]",
+                "bot `{}`: `{webhook_secret_key}` must contain 1-256 characters matching [A-Za-z0-9_-]",
                 bot.id
             )));
         }
@@ -557,7 +1008,7 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
                 || token.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
             {
                 return Err(ConfigError::Validation(format!(
-                    "bot `{}`: `bot_token` must not be empty or contain whitespace, '/', '?', or '#'",
+                    "bot `{}`: `{bot_token_key}` must not be empty or contain whitespace, '/', '?', or '#'",
                     bot.id
                 )));
             }
@@ -623,7 +1074,7 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
             && !is_valid_downstream_secret(secret)
         {
             return Err(ConfigError::Validation(format!(
-                "bot `{}`: `downstream_secret` must contain 32-256 printable non-whitespace ASCII characters",
+                "bot `{}`: `{downstream_secret_key}` must contain 32-256 printable non-whitespace ASCII characters",
                 bot.id
             )));
         }
@@ -719,11 +1170,11 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     if let Some(admin) = &config.admin {
+        let admin_token_key = sources.admin_token;
         if admin.token.len() < 32 || !admin.token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(ConfigError::Validation(
-                "`admin.token` must be at least 32 printable non-whitespace ASCII characters"
-                    .to_owned(),
-            ));
+            return Err(ConfigError::Validation(format!(
+                "`{admin_token_key}` must be at least 32 printable non-whitespace ASCII characters"
+            )));
         }
         if let Some(admin_listen) = &admin.listen {
             let admin_addr = admin_listen.parse::<SocketAddr>().map_err(|e| {
@@ -2072,6 +2523,1278 @@ webhook_secret = "valid-secret"
         assert!(
             display.contains("invalid type: <redacted>, expected"),
             "expected sanitized invalid type diagnostic, got: {display}"
+        );
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, VarError> + use<> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| map.get(key).cloned().ok_or(VarError::NotPresent)
+    }
+
+    #[test]
+    fn resolves_secrets_from_env() {
+        let text = r#"
+listen = "127.0.0.1:8080"
+
+[admin]
+token_env = "TELEGATEWAY_TEST_F1_ADMIN_TOKEN"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_WEBHOOK_SECRET"
+bot_token_env = "TELEGATEWAY_TEST_F1_BOT_TOKEN"
+"#;
+        let lookup = env_map(&[
+            (
+                "TELEGATEWAY_TEST_F1_ADMIN_TOKEN",
+                "admin-token-from-env-at-least-32-characters-long",
+            ),
+            ("TELEGATEWAY_TEST_F1_WEBHOOK_SECRET", "env_webhook_secret-1"),
+            (
+                "TELEGATEWAY_TEST_F1_BOT_TOKEN",
+                "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+            ),
+        ]);
+        let config = load_from_str_with(text, None, lookup).unwrap();
+        assert_eq!(config.bots[0].webhook_secret, "env_webhook_secret-1");
+        assert_eq!(
+            config.bots[0].bot_token.as_deref(),
+            Some("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11")
+        );
+        assert_eq!(
+            config.admin.as_ref().unwrap().token,
+            "admin-token-from-env-at-least-32-characters-long"
+        );
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("admin-token-from-env-at-least-32-characters-long"));
+        assert!(!debug.contains("env_webhook_secret-1"));
+        assert!(!debug.contains("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"));
+    }
+
+    #[test]
+    fn resolves_secrets_from_files_and_trims_trailing_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let webhook_lf = dir.path().join("webhook_lf.secret");
+        let webhook_crlf = dir.path().join("webhook_crlf.secret");
+        let bot_token = dir.path().join("bot_token.secret");
+        let admin_token = dir.path().join("admin_token.secret");
+
+        std::fs::write(&webhook_lf, "file_webhook_lf\n").unwrap();
+        std::fs::write(&webhook_crlf, "file_webhook_crlf\r\n").unwrap();
+        std::fs::write(&bot_token, "987654:BOT-TOKEN_file\r\n\n").unwrap();
+        std::fs::write(
+            &admin_token,
+            "admin-token-from-file-at-least-32-characters\r\n",
+        )
+        .unwrap();
+
+        let text = format!(
+            r#"
+listen = "127.0.0.1:8080"
+
+[admin]
+token_file = "{}"
+
+[[bots]]
+id = "bot-lf"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+bot_token_file = "{}"
+
+[[bots]]
+id = "bot-crlf"
+downstream_url = "http://127.0.0.1:8082/webhook"
+webhook_secret_file = "{}"
+"#,
+            admin_token.display(),
+            webhook_lf.display(),
+            bot_token.display(),
+            webhook_crlf.display(),
+        );
+
+        let config = load_from_str(&text).unwrap();
+        assert_eq!(
+            config.admin.as_ref().unwrap().token,
+            "admin-token-from-file-at-least-32-characters"
+        );
+        assert_eq!(config.bots[0].webhook_secret, "file_webhook_lf");
+        assert_eq!(
+            config.bots[0].bot_token.as_deref(),
+            Some("987654:BOT-TOKEN_file")
+        );
+        assert_eq!(config.bots[1].webhook_secret, "file_webhook_crlf");
+        assert_eq!(config.bots[1].bot_token, None);
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("admin-token-from-file-at-least-32-characters"));
+        assert!(!debug.contains("file_webhook_lf"));
+        assert!(!debug.contains("file_webhook_crlf"));
+        assert!(!debug.contains("987654:BOT-TOKEN_file"));
+    }
+
+    #[test]
+    fn load_resolves_relative_secret_files_from_config_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        std::fs::create_dir(&secrets_dir).unwrap();
+
+        std::fs::write(secrets_dir.join("webhook.txt"), "rel_webhook_secret\n").unwrap();
+        std::fs::write(secrets_dir.join("bot_token.txt"), "111:rel-bot-token\n").unwrap();
+        std::fs::write(
+            secrets_dir.join("admin.txt"),
+            "relative-admin-token-at-least-32-chars-long\n",
+        )
+        .unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+listen = "127.0.0.1:8080"
+
+[admin]
+token_file = "secrets/admin.txt"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "secrets/webhook.txt"
+bot_token_file = "secrets/bot_token.txt"
+"#,
+        )
+        .unwrap();
+
+        let config = load(&config_path).unwrap();
+        assert_eq!(config.bots[0].webhook_secret, "rel_webhook_secret");
+        assert_eq!(
+            config.bots[0].bot_token.as_deref(),
+            Some("111:rel-bot-token")
+        );
+        assert_eq!(
+            config.admin.as_ref().unwrap().token,
+            "relative-admin-token-at-least-32-chars-long"
+        );
+    }
+
+    #[test]
+    fn rejects_multiple_secret_sources() {
+        let cases = [
+            // webhook_secret combinations
+            (
+                "webhook_secret",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "inline-secret"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_WS"
+"#,
+            ),
+            (
+                "webhook_secret",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "inline-secret"
+webhook_secret_file = "/tmp/secret"
+"#,
+            ),
+            (
+                "webhook_secret",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_WS"
+webhook_secret_file = "/tmp/secret"
+"#,
+            ),
+            (
+                "webhook_secret",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "inline-secret"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_WS"
+webhook_secret_file = "/tmp/secret"
+"#,
+            ),
+            // bot_token combinations
+            (
+                "bot_token",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+bot_token = "123:inline"
+bot_token_env = "TELEGATEWAY_TEST_F1_BT"
+"#,
+            ),
+            (
+                "bot_token",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+bot_token = "123:inline"
+bot_token_file = "/tmp/bt"
+"#,
+            ),
+            (
+                "bot_token",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+bot_token_env = "TELEGATEWAY_TEST_F1_BT"
+bot_token_file = "/tmp/bt"
+"#,
+            ),
+            // admin.token combinations
+            (
+                "admin.token",
+                r#"
+listen = "127.0.0.1:8080"
+[admin]
+token = "12345678901234567890123456789012"
+token_env = "TELEGATEWAY_TEST_F1_ADMIN"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#,
+            ),
+            (
+                "admin.token",
+                r#"
+listen = "127.0.0.1:8080"
+[admin]
+token = "12345678901234567890123456789012"
+token_file = "/tmp/admin"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#,
+            ),
+            (
+                "admin.token",
+                r#"
+listen = "127.0.0.1:8080"
+[admin]
+token_env = "TELEGATEWAY_TEST_F1_ADMIN"
+token_file = "/tmp/admin"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#,
+            ),
+        ];
+
+        for (expected_field, toml_text) in cases {
+            let err = load_from_str(toml_text).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "expected validation error for `{expected_field}`, got: {msg}"
+            );
+            assert!(
+                msg.contains("at most one") && msg.contains(expected_field),
+                "unexpected message for `{expected_field}`: {msg}"
+            );
+            assert!(!msg.contains("inline-secret"));
+            assert!(!msg.contains("123:inline"));
+            assert!(!msg.contains("12345678901234567890123456789012"));
+        }
+    }
+
+    #[test]
+    fn rejects_missing_required_secrets() {
+        let missing_webhook = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+"#;
+        let err = load_from_str(missing_webhook).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret") && msg.contains("required"));
+
+        let missing_admin_token = r#"
+listen = "127.0.0.1:8080"
+[admin]
+listen = "127.0.0.1:9090"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#;
+        let err = load_from_str(missing_admin_token).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("admin.token") && msg.contains("required"));
+    }
+
+    #[test]
+    fn rejects_unset_empty_or_non_utf8_env_vars_without_leaking_values() {
+        // Real std::env::var path for a guaranteed-unset variable
+        let unset_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_UNSET_VAR_9F3A"
+"#;
+        let err = load_from_str(unset_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret_env"));
+        assert!(msg.contains("TELEGATEWAY_TEST_F1_UNSET_VAR_9F3A"));
+        assert!(msg.contains("not set"));
+
+        // Empty env var name
+        let empty_env_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "   "
+"#;
+        let err = load_from_str(empty_env_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret_env") && msg.contains("must not be empty"));
+
+        // Non-UTF-8 env var must never leak the underlying OsString
+        let err = load_from_str_with(unset_toml, None, |_| {
+            Err(VarError::NotUnicode(std::ffi::OsString::from(
+                "super-secret-non-utf8-marker",
+            )))
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("TELEGATEWAY_TEST_F1_UNSET_VAR_9F3A"));
+        assert!(msg.contains("not valid UTF-8"));
+        assert!(!msg.contains("super-secret-non-utf8-marker"));
+    }
+
+    #[test]
+    fn rejects_unreadable_empty_or_non_utf8_secret_files() {
+        let missing_path = "/nonexistent/telegateway-f1/secret.txt";
+        let missing_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{missing_path}"
+"#
+        );
+        let err = load_from_str(&missing_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret_file"));
+        assert!(msg.contains(missing_path));
+
+        let empty_path_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "  "
+"#;
+        let err = load_from_str(empty_path_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret_file") && msg.contains("must not be empty"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_utf8 = dir.path().join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, b'm', b'a', b'r', b'k', b'e', b'r']).unwrap();
+        let bad_utf8_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            bad_utf8.display()
+        );
+        let err = load_from_str(&bad_utf8_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains(&bad_utf8.display().to_string()));
+        assert!(!msg.contains("marker"));
+    }
+
+    #[test]
+    fn validates_resolved_secrets_and_preserves_internal_or_leading_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Short admin token from file (< 32 chars)
+        let short_admin = dir.path().join("short_admin.txt");
+        std::fs::write(&short_admin, "too-short-secret-value\n").unwrap();
+        let short_admin_toml = format!(
+            "{}\n[admin]\ntoken_file = \"{}\"\n",
+            valid_toml(),
+            short_admin.display()
+        );
+        let err = load_from_str(&short_admin_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("admin.token"));
+        assert!(!msg.contains("too-short-secret-value"));
+
+        // Leading whitespace in secret file is preserved and rejected by validation
+        let leading_ws = dir.path().join("leading_ws.txt");
+        std::fs::write(&leading_ws, " valid_looking_secret\n").unwrap();
+        let leading_ws_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            leading_ws.display()
+        );
+        let err = load_from_str(&leading_ws_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret"));
+        assert!(!msg.contains("valid_looking_secret"));
+
+        // Internal newline in secret file is preserved and rejected by validation
+        let internal_nl = dir.path().join("internal_nl.txt");
+        std::fs::write(&internal_nl, "line1\nline2\n").unwrap();
+        let internal_nl_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            internal_nl.display()
+        );
+        let err = load_from_str(&internal_nl_toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+
+        // Invalid characters in webhook_secret_env are rejected without leaking value
+        let env_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "TELEGATEWAY_TEST_F1_BAD_WS"
+"#;
+        let err = load_from_str_with(
+            env_toml,
+            None,
+            env_map(&[("TELEGATEWAY_TEST_F1_BAD_WS", "bad secret!value")]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret"));
+        assert!(!msg.contains("bad secret!value"));
+
+        // Newline-only bot_token_file trims to empty and is rejected
+        let empty_bt = dir.path().join("empty_bt.txt");
+        std::fs::write(&empty_bt, "\r\n").unwrap();
+        let empty_bt_toml = format!(
+            "{}\nbot_token_file = \"{}\"\n",
+            valid_toml(),
+            empty_bt.display()
+        );
+        let err = load_from_str(&empty_bt_toml).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(m) if m.contains("bot_token")));
+    }
+
+    #[test]
+    fn rejects_typos_in_secret_source_fields() {
+        let cases = [
+            (
+                "webhook_secret_en",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_en = "MY_VAR"
+"#,
+            ),
+            (
+                "bot_token_fil",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+bot_token_fil = "/tmp/token"
+"#,
+            ),
+            (
+                "downstream_secret_fiel",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+downstream_secret_fiel = "/tmp/downstream_secret"
+"#,
+            ),
+            (
+                "downstream_secret_en",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+downstream_secret_en = "MY_DOWNSTREAM_SECRET"
+"#,
+            ),
+            (
+                "token_en",
+                r#"
+listen = "127.0.0.1:8080"
+[admin]
+token_en = "MY_ADMIN_TOKEN"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#,
+            ),
+        ];
+
+        for (field, toml_text) in cases {
+            let err = load_from_str(toml_text).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Parse(msg) if msg.contains(&format!("unknown field `{field}`"))),
+                "unexpected error for `{field}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_config_round_trip_preserves_every_field_through_load_from_str() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = dummy_pem_pair(&dir, "main");
+        let (admin_cert_path, admin_key_path) = dummy_pem_pair(&dir, "admin");
+
+        let text = format!(
+            r#"
+listen = "0.0.0.0:9999"
+public_url = "https://gateway.example.com"
+auto_register = true
+
+[tls]
+cert_path = "{cert_path}"
+key_path = "{key_path}"
+
+[outbox]
+path = "/var/lib/telegateway/custom-outbox.db"
+max_attempts = 12
+poll_interval_ms = 250
+delivered_retention_days = 14
+max_pending = 500
+max_dead_letters = 250
+delivery_concurrency = 8
+in_flight_sweep_secs = 120
+in_flight_max_age_secs = 900
+
+[circuit_breaker]
+failure_threshold = 9
+cooldown_secs = 30
+max_cooldown_secs = 300
+
+[admin]
+token_env = "ADMIN_TOKEN_PARITY"
+listen = "127.0.0.1:9099"
+metrics = true
+
+[admin.tls]
+cert_path = "{admin_cert_path}"
+key_path = "{admin_key_path}"
+
+[otel]
+endpoint = "https://otel.internal:4318"
+service_name = "custom-gateway"
+
+[ingress]
+telegram_ip_allowlist = true
+allow_cidrs = ["10.0.0.0/8", "2001:db8::/32"]
+trust_proxy_headers = true
+trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
+proxy_header = "x-real-ip"
+
+[[bots]]
+id = "alpha"
+bot_token_env = "BOT_TOKEN_PARITY"
+downstream_url = "https://bot.internal:8443/hook"
+webhook_secret_env = "WEBHOOK_SECRET_PARITY"
+rate_limit_per_minute = 120
+allowed_updates = ["message", "callback_query"]
+rate_limit_burst = 15
+global_rate_limit_per_minute = 600
+delivery_timeout_secs = 45
+delivery_concurrency = 4
+max_pending = 250
+downstream_secret_env = "DOWNSTREAM_SECRET_PARITY"
+"#
+        );
+
+        let lookup = env_map(&[
+            (
+                "ADMIN_TOKEN_PARITY",
+                "admin-token-0123456789abcdef0123456789abcdef",
+            ),
+            ("BOT_TOKEN_PARITY", "123456:ABC-DEF_bot-token"),
+            ("WEBHOOK_SECRET_PARITY", "non-default-webhook_secret-42"),
+            (
+                "DOWNSTREAM_SECRET_PARITY",
+                "downstream-hmac-secret-0123456789abcdef",
+            ),
+        ]);
+
+        let config = load_from_str_with(&text, None, lookup).unwrap();
+
+        // Exhaustive destructuring (no `..`) ensures adding any field to
+        // Config / BotConfig / AdminConfig / IngressConfig / OutboxConfig /
+        // CircuitBreakerConfig / TlsConfig / OtelConfig without updating Raw*
+        // fails compilation.
+        let Config {
+            listen,
+            bots,
+            public_url,
+            auto_register,
+            tls,
+            outbox:
+                OutboxConfig {
+                    path,
+                    max_attempts,
+                    poll_interval_ms,
+                    delivered_retention_days,
+                    max_pending,
+                    max_dead_letters,
+                    delivery_concurrency,
+                    in_flight_sweep_secs,
+                    in_flight_max_age_secs,
+                },
+            circuit_breaker:
+                CircuitBreakerConfig {
+                    failure_threshold,
+                    cooldown_secs,
+                    max_cooldown_secs,
+                },
+            admin,
+            otel,
+            ingress:
+                IngressConfig {
+                    telegram_ip_allowlist,
+                    allow_cidrs,
+                    trust_proxy_headers,
+                    trusted_proxy_cidrs,
+                    proxy_header,
+                },
+        } = config;
+
+        assert_eq!(listen, "0.0.0.0:9999");
+        assert_eq!(public_url.as_deref(), Some("https://gateway.example.com"));
+        assert!(auto_register);
+
+        let TlsConfig {
+            cert_path: got_cert,
+            key_path: got_key,
+        } = tls.expect("tls should be present");
+        assert_eq!(got_cert, cert_path);
+        assert_eq!(got_key, key_path);
+
+        assert_eq!(path, "/var/lib/telegateway/custom-outbox.db");
+        assert_eq!(max_attempts, 12);
+        assert_eq!(poll_interval_ms, 250);
+        assert_eq!(delivered_retention_days, 14);
+        assert_eq!(max_pending, 500);
+        assert_eq!(max_dead_letters, 250);
+        assert_eq!(delivery_concurrency, 8);
+        assert_eq!(in_flight_sweep_secs, 120);
+        assert_eq!(in_flight_max_age_secs, 900);
+
+        assert_eq!(failure_threshold, 9);
+        assert_eq!(cooldown_secs, 30);
+        assert_eq!(max_cooldown_secs, 300);
+
+        let AdminConfig {
+            token: admin_token,
+            listen: admin_listen,
+            tls: admin_tls,
+            metrics: admin_metrics,
+        } = admin.expect("admin should be present");
+        assert_eq!(admin_token, "admin-token-0123456789abcdef0123456789abcdef");
+        assert_eq!(admin_listen.as_deref(), Some("127.0.0.1:9099"));
+        assert!(admin_metrics);
+        assert_eq!(
+            admin_tls,
+            Some(AdminTlsConfig::Custom(TlsConfig {
+                cert_path: admin_cert_path,
+                key_path: admin_key_path,
+            }))
+        );
+
+        let OtelConfig {
+            endpoint,
+            service_name,
+        } = otel.expect("otel should be present");
+        assert_eq!(endpoint, "https://otel.internal:4318");
+        assert_eq!(service_name, "custom-gateway");
+
+        assert!(telegram_ip_allowlist);
+        assert_eq!(
+            allow_cidrs,
+            vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()]
+        );
+        assert!(trust_proxy_headers);
+        assert_eq!(
+            trusted_proxy_cidrs,
+            vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()]
+        );
+        assert_eq!(proxy_header, ProxyHeader::XRealIp);
+
+        assert_eq!(bots.len(), 1);
+        let BotConfig {
+            id,
+            bot_token,
+            downstream_url,
+            webhook_secret,
+            rate_limit_per_minute,
+            allowed_updates,
+            rate_limit_burst,
+            global_rate_limit_per_minute,
+            delivery_timeout_secs,
+            delivery_concurrency: bot_delivery_concurrency,
+            max_pending: bot_max_pending,
+            downstream_secret,
+        } = bots.into_iter().next().unwrap();
+        assert_eq!(id, "alpha");
+        assert_eq!(bot_token.as_deref(), Some("123456:ABC-DEF_bot-token"));
+        assert_eq!(downstream_url, "https://bot.internal:8443/hook");
+        assert_eq!(webhook_secret, "non-default-webhook_secret-42");
+        assert_eq!(rate_limit_per_minute, 120);
+        assert_eq!(
+            allowed_updates,
+            Some(vec!["message".to_owned(), "callback_query".to_owned()])
+        );
+        assert_eq!(rate_limit_burst, Some(15));
+        assert_eq!(global_rate_limit_per_minute, Some(600));
+        assert_eq!(delivery_timeout_secs, Some(45));
+        assert_eq!(bot_delivery_concurrency, Some(4));
+        assert_eq!(bot_max_pending, Some(250));
+        assert_eq!(
+            downstream_secret.as_deref(),
+            Some("downstream-hmac-secret-0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn resolves_downstream_secret_from_env_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        std::fs::create_dir(&secrets_dir).unwrap();
+        std::fs::write(
+            secrets_dir.join("downstream.secret"),
+            "file-downstream-hmac-secret-0123456789ab\r\n",
+        )
+        .unwrap();
+
+        // Relative *_file resolution via `load`
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "file-bot"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+downstream_secret_file = "secrets/downstream.secret"
+"#,
+        )
+        .unwrap();
+        let cfg = load(&cfg_path).unwrap();
+        assert_eq!(
+            cfg.bots[0].downstream_secret.as_deref(),
+            Some("file-downstream-hmac-secret-0123456789ab")
+        );
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("file-downstream-hmac-secret-0123456789ab"));
+
+        // *_env resolution via `load_from_str_with`
+        let env_toml = format!(
+            "{}\ndownstream_secret_env = \"DEMO_DOWNSTREAM_SECRET\"\n",
+            valid_toml()
+        );
+        let cfg = load_from_str_with(
+            &env_toml,
+            None,
+            env_map(&[(
+                "DEMO_DOWNSTREAM_SECRET",
+                "env-downstream-hmac-secret-0123456789abc",
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.bots[0].downstream_secret.as_deref(),
+            Some("env-downstream-hmac-secret-0123456789abc")
+        );
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("env-downstream-hmac-secret-0123456789abc"));
+    }
+
+    #[test]
+    fn rejects_multiple_downstream_secret_sources_and_invalid_values() {
+        let inline_val = "inline-downstream-secret-0123456789abcd";
+        let mutual_exclusion_cases = [
+            format!(
+                "{}\ndownstream_secret = \"{inline_val}\"\ndownstream_secret_env = \"DS_ENV\"\n",
+                valid_toml()
+            ),
+            format!(
+                "{}\ndownstream_secret = \"{inline_val}\"\ndownstream_secret_file = \"/tmp/ds\"\n",
+                valid_toml()
+            ),
+            format!(
+                "{}\ndownstream_secret_env = \"DS_ENV\"\ndownstream_secret_file = \"/tmp/ds\"\n",
+                valid_toml()
+            ),
+            format!(
+                "{}\ndownstream_secret = \"{inline_val}\"\ndownstream_secret_env = \"DS_ENV\"\ndownstream_secret_file = \"/tmp/ds\"\n",
+                valid_toml()
+            ),
+        ];
+
+        for toml_text in &mutual_exclusion_cases {
+            let err = load_from_str(toml_text).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(
+                msg.contains("at most one") && msg.contains("downstream_secret"),
+                "unexpected mutual exclusion error: {msg}"
+            );
+            assert!(
+                !msg.contains(inline_val),
+                "error leaked inline secret: {msg}"
+            );
+        }
+
+        // Invalid env var name must not echo the pasted value
+        let bad_env_name = "pasted-downstream-secret-with-dashes";
+        let bad_env_toml = format!(
+            "{}\ndownstream_secret_env = \"{bad_env_name}\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&bad_env_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("downstream_secret_env"), "{msg}");
+        assert!(
+            !msg.contains(bad_env_name),
+            "invalid env var value echoed: {msg}"
+        );
+
+        // Provenance for downstream_secret_env failing 32-char / graphic ASCII check (including trailing newline)
+        let ds_env_toml = format!(
+            "{}\ndownstream_secret_env = \"DS_SHORT_ENV\"\n",
+            valid_toml()
+        );
+        for bad_val in [
+            "too-short-downstream-secret",
+            "downstream-secret-long-enough-trailing-nl\n",
+        ] {
+            let err = load_from_str_with(&ds_env_toml, None, env_map(&[("DS_SHORT_ENV", bad_val)]))
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(
+                msg.contains("bot `demo`: `downstream_secret_env`") && msg.contains("32-256"),
+                "expected downstream_secret_env provenance in error: {msg}"
+            );
+            assert!(
+                !msg.contains(bad_val.trim()),
+                "error leaked downstream_secret_env value: {msg}"
+            );
+        }
+
+        // Provenance for downstream_secret_file failing 32-char validation
+        let dir = tempfile::tempdir().unwrap();
+        let short_file = dir.path().join("short_ds.txt");
+        std::fs::write(&short_file, "too-short-file-downstream-val\n").unwrap();
+        let ds_file_toml = format!(
+            "{}\ndownstream_secret_file = \"{}\"\n",
+            valid_toml(),
+            short_file.display()
+        );
+        let err = load_from_str(&ds_file_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(
+            msg.contains("bot `demo`: `downstream_secret_file`") && msg.contains("32-256"),
+            "expected downstream_secret_file provenance in error: {msg}"
+        );
+        assert!(
+            !msg.contains("too-short-file-downstream-val"),
+            "error leaked downstream_secret_file value: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_env_var_names_without_echoing_value() {
+        let invalid_names = [
+            " FOO ",
+            "$FOO",
+            "1INVALID_START",
+            "pasted-secret-with-dashes",
+            "123456:ABC-DEF_pasted_bot_token",
+            "secret/with/slashes",
+        ];
+
+        for bad in invalid_names {
+            let webhook_toml = format!(
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "{bad}"
+"#
+            );
+            let err = load_from_str(&webhook_toml).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(
+                msg.contains("webhook_secret_env"),
+                "expected key name in error for `{bad}`: {msg}"
+            );
+            assert!(
+                !msg.contains(bad) && !msg.contains(bad.trim()),
+                "error must not echo invalid env var value `{bad}`: {msg}"
+            );
+
+            let admin_toml = format!("{}\n[admin]\ntoken_env = \"{bad}\"\n", valid_toml());
+            let err = load_from_str(&admin_toml).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(
+                msg.contains("admin.token_env"),
+                "expected key name in error for `{bad}`: {msg}"
+            );
+            assert!(
+                !msg.contains(bad) && !msg.contains(bad.trim()),
+                "error must not echo invalid admin env var value `{bad}`: {msg}"
+            );
+        }
+
+        // Leading/trailing whitespace on *_file paths is rejected cleanly
+        for bad_path in [
+            " /tmp/secret.txt",
+            "/tmp/secret.txt ",
+            "\t/tmp/secret.txt\n",
+        ] {
+            let file_toml = format!(
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = {:?}
+"#,
+                bad_path
+            );
+            let err = load_from_str(&file_toml).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(
+                msg.contains("webhook_secret_file") && msg.contains("whitespace"),
+                "unexpected error for path {bad_path:?}: {msg}"
+            );
+            assert!(!msg.contains("/tmp/secret.txt"));
+        }
+    }
+
+    #[test]
+    fn validation_errors_report_exact_secret_source_key_without_leaking_value() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. webhook_secret_env with trailing CRLF (intentionally NOT trimmed)
+        let ws_env_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "alpha"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_env = "ALPHA_WS_ENV"
+"#;
+        let err = load_from_str_with(
+            ws_env_toml,
+            None,
+            env_map(&[("ALPHA_WS_ENV", "valid_looking_but_crlf\r\n")]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("bot `alpha`: `webhook_secret_env`"), "{msg}");
+        assert!(!msg.contains("valid_looking_but_crlf"));
+
+        // 2. webhook_secret_file with invalid characters
+        let ws_file = dir.path().join("ws_bad.txt");
+        std::fs::write(&ws_file, "bad secret from file!\n").unwrap();
+        let ws_file_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "alpha"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            ws_file.display()
+        );
+        let err = load_from_str(&ws_file_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("bot `alpha`: `webhook_secret_file`"), "{msg}");
+        assert!(!msg.contains("bad secret from file!"));
+
+        // 3. bot_token_env with trailing newline (intentionally NOT trimmed)
+        let bt_env_toml = format!("{}\nbot_token_env = \"DEMO_BT_ENV\"\n", valid_toml());
+        let err = load_from_str_with(
+            &bt_env_toml,
+            None,
+            env_map(&[("DEMO_BT_ENV", "123456:token_with_newline\n")]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("bot `demo`: `bot_token_env`"), "{msg}");
+        assert!(!msg.contains("token_with_newline"));
+
+        // 4. bot_token_file with slash
+        let bt_file = dir.path().join("bt_bad.txt");
+        std::fs::write(&bt_file, "123456/bad_slash_token\n").unwrap();
+        let bt_file_toml = format!(
+            "{}\nbot_token_file = \"{}\"\n",
+            valid_toml(),
+            bt_file.display()
+        );
+        let err = load_from_str(&bt_file_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("bot `demo`: `bot_token_file`"), "{msg}");
+        assert!(!msg.contains("bad_slash_token"));
+
+        // 5. admin.token_env too short / trailing newline
+        let admin_env_toml = format!("{}\n[admin]\ntoken_env = \"ADMIN_TOK_ENV\"\n", valid_toml());
+        let err = load_from_str_with(
+            &admin_env_toml,
+            None,
+            env_map(&[(
+                "ADMIN_TOK_ENV",
+                "admin-token-long-enough-but-trailing-newline\n",
+            )]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("`admin.token_env`"), "{msg}");
+        assert!(!msg.contains("admin-token-long-enough-but-trailing-newline"));
+
+        // 6. admin.token_file too short
+        let admin_file = dir.path().join("admin_short.txt");
+        std::fs::write(&admin_file, "too-short-admin-secret\n").unwrap();
+        let admin_file_toml = format!(
+            "{}\n[admin]\ntoken_file = \"{}\"\n",
+            valid_toml(),
+            admin_file.display()
+        );
+        let err = load_from_str(&admin_file_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("`admin.token_file`"), "{msg}");
+        assert!(!msg.contains("too-short-admin-secret"));
+    }
+
+    #[test]
+    fn rejects_oversized_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("huge.secret");
+        let mut payload = b"secret-prefix-sentinel-".to_vec();
+        payload.resize(MAX_SECRET_FILE_BYTES as usize + 1, b'a');
+        std::fs::write(&oversized, &payload).unwrap();
+
+        let toml_text = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            oversized.display()
+        );
+        let err = load_from_str(&toml_text).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("webhook_secret_file"), "{msg}");
+        assert!(msg.contains("exceeds maximum size of 16384 bytes"), "{msg}");
+        assert!(!msg.contains("secret-prefix-sentinel"));
+
+        // Exactly MAX_SECRET_FILE_BYTES is allowed through the size check
+        let exact = dir.path().join("exact.secret");
+        let mut exact_payload = b"valid-admin-token-of-at-least-32-chars".to_vec();
+        exact_payload.resize(MAX_SECRET_FILE_BYTES as usize, b'\n');
+        std::fs::write(&exact, &exact_payload).unwrap();
+
+        let exact_toml = format!(
+            "{}\n[admin]\ntoken_file = \"{}\"\n",
+            valid_toml(),
+            exact.display()
+        );
+        let config = load_from_str(&exact_toml).unwrap();
+        assert_eq!(
+            config.admin.as_ref().unwrap().token,
+            "valid-admin-token-of-at-least-32-chars"
+        );
+    }
+
+    #[test]
+    fn toml_parse_error_strips_source_snippet_and_hides_inline_secrets() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            (
+                "super-secret-syntax-err-value",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "super-secret-syntax-err-value" trailing_garbage
+"#,
+                None,
+            ),
+            (
+                "super-secret-unknown-field-value",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_typo = "super-secret-unknown-field-value"
+"#,
+                Some("unknown field `webhook_secret_typo`"),
+            ),
+            (
+                "9876543210",
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = 9876543210
+"#,
+                Some("invalid type: <redacted>, expected"),
+            ),
+            (
+                "never-leak-string-secret",
+                r#"
+listen = "127.0.0.1:8080"
+[outbox]
+max_pending = "never-leak-string-secret"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "another-inline-secret"
+"#,
+                Some("invalid type: <redacted>, expected"),
+            ),
+        ];
+
+        for &(secret, toml_text, expected_fragment) in cases {
+            let err = load_from_str(toml_text).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)));
+            assert!(
+                std::error::Error::source(&err).is_none(),
+                "ConfigError::Parse must not expose raw toml::de::Error via Error::source()"
+            );
+
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            let anyhow_err = anyhow::Error::from(err);
+            let anyhow_debug = format!("{anyhow_err:?}");
+            let anyhow_alt = format!("{anyhow_err:#}");
+
+            assert!(
+                !display.contains(secret),
+                "Display leaked secret: {display}"
+            );
+            assert!(!debug.contains(secret), "Debug leaked secret: {debug}");
+            assert!(
+                !anyhow_debug.contains(secret),
+                "anyhow Debug leaked secret: {anyhow_debug}"
+            );
+            assert!(
+                !anyhow_alt.contains(secret),
+                "anyhow alternate Display leaked secret: {anyhow_alt}"
+            );
+            assert!(
+                !debug.contains("another-inline-secret"),
+                "Debug leaked unrelated inline secret from config body: {debug}"
+            );
+
+            if let Some(fragment) = expected_fragment {
+                assert!(
+                    display.contains(fragment),
+                    "expected `{fragment}` in Display: {display}"
+                );
+                assert!(
+                    debug.contains(fragment),
+                    "expected `{fragment}` in Debug: {debug}"
+                );
+            }
+        }
+
+        // Also verify `invalid value:` scrubbing with and without `, expected `.
+        assert_eq!(
+            sanitize_toml_error_message("invalid value: integer `-999`, expected u32"),
+            "invalid value: <redacted>, expected u32"
+        );
+        assert_eq!(
+            sanitize_toml_error_message("invalid value: string \"s3cr3t\""),
+            "invalid value: <redacted>"
+        );
+        assert_eq!(
+            sanitize_toml_error_message("missing field `downstream_url`"),
+            "missing field `downstream_url`"
         );
     }
 }

@@ -41,7 +41,7 @@ auto_register = true
 ```
 
 and put each bot's token from [@BotFather](https://t.me/BotFather) in its
-`[[bots]]` section as `bot_token`. On startup the gateway calls `setWebhook`
+`[[bots]]` section as `bot_token` (or `bot_token_env` / `bot_token_file`). On startup the gateway calls `setWebhook`
 for every bot that has a token and logs the result:
 
 ```sh
@@ -156,7 +156,9 @@ rate_limit_per_minute = 30
 | `circuit_breaker.failure_threshold` | Consecutive failures that trip the breaker (default `5`, min `1`). |
 | `circuit_breaker.cooldown_secs` | Pause before a recovery probe (default `60`, min `1`). |
 | `circuit_breaker.max_cooldown_secs` | Cap for doubling cooldown (default `600`, must be `>= cooldown_secs`). |
-| `admin.token`                | Bearer token for the admin API (`/outbox`, `/outbox/replay`, `/outbox/requeue`, `/status`, and optional `/metrics`; min 32 printable non-whitespace ASCII chars). Routes absent when unset. |
+| `admin.token`                | Bearer token for the admin API (`/outbox`, `/outbox/replay`, `/outbox/requeue`, `/status`, and optional `/metrics`; min 32 printable non-whitespace ASCII chars). Mutually exclusive with `admin.token_env` and `admin.token_file`; exactly one is required when `[admin]` is present. Routes absent when `[admin]` is unset. |
+| `admin.token_env`            | Environment variable name (`[A-Za-z_][A-Za-z0-9_]*`) holding the admin bearer token; value is used verbatim and intentionally **not** trimmed. Mutually exclusive with `admin.token` and `admin.token_file`. |
+| `admin.token_file`           | Path to a file (max 16 KiB) holding the admin bearer token (trailing `\r`/`\n` trimmed; relative paths resolve from the config file's directory). Mutually exclusive with `admin.token` and `admin.token_env`. |
 | `admin.listen`               | Optional separate address for admin API; absent from public listener when set. |
 | `admin.tls`                  | Optional TLS override for `admin.listen` (requires `admin.listen`). Omitted: inherit top-level `[tls]`; `false`: plain HTTP; `true`: require inheriting `[tls]`; `[admin.tls]` table with `cert_path` and `key_path`: dedicated certificate and key. |
 | `admin.metrics`              | Expose Prometheus `GET /metrics` on the admin router (default `false`). |
@@ -168,17 +170,25 @@ rate_limit_per_minute = 30
 | `ingress.trusted_proxy_cidrs` | IPv4/IPv6 CIDR blocks of reverse proxies whose forwarding headers are trusted when `trust_proxy_headers` is `true` (default `[]`; must be non-empty when `trust_proxy_headers = true`). Avoid `/0` wildcards (`0.0.0.0/0`, `::/0`), which trust all peers and allow any direct caller to spoof forwarding headers (logs a `WARN`). Hot-reloadable via `SIGHUP`. |
 | `ingress.proxy_header`       | Forwarding header inspected when `trust_proxy_headers` is `true`: `"x-forwarded-for"` (default, rightmost comma-separated entry) or `"x-real-ip"`. Only the configured header is inspected (no cross-header fallback), and present-but-blank or malformed values fail closed (`403`). Single-hop reverse proxies can use either `"x-forwarded-for"` or `"x-real-ip"`. In a multi-hop chain (e.g. CDN → proxy → gateway), configure the trusted edge proxy to forward the original client IP via a single overwritable header (`proxy_header = "x-real-ip"`); placing CDN IP ranges in `allow_cidrs` instead delegates Telegram source-IP verification to the CDN rather than enforcing Telegram CIDRs at `telegateway`. Hot-reloadable via `SIGHUP`. |
 | `bots[].id`                  | Public id used in the webhook route. Must be unique.         |
-| `bots[].bot_token`            | Optional Telegram bot token used for `auto_register` on startup (restart required to take effect). |
+| `bots[].bot_token`           | Optional Telegram bot token used for `auto_register` on startup (restart required to take effect). Mutually exclusive with `bots[].bot_token_env` and `bots[].bot_token_file`. |
+| `bots[].bot_token_env`       | Optional environment variable name (`[A-Za-z_][A-Za-z0-9_]*`) holding the Telegram bot token; value is used verbatim and intentionally **not** trimmed. Mutually exclusive with `bots[].bot_token` and `bots[].bot_token_file`. |
+| `bots[].bot_token_file`      | Optional path to a file (max 16 KiB) holding the Telegram bot token (trailing `\r`/`\n` trimmed; relative paths resolve from the config file's directory). Mutually exclusive with `bots[].bot_token` and `bots[].bot_token_env`. |
 | `bots[].downstream_url`      | Internal bot endpoint receiving the forwarded update. Hot-reloadable via `SIGHUP` (also resets the bot's circuit breaker immediately for failover). |
-| `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. Hot-reloadable via `SIGHUP` (switches immediately with no dual-secret grace window). |
+| `bots[].webhook_secret`      | Compared in constant time against Telegram's secret header. Mutually exclusive with `bots[].webhook_secret_env` and `bots[].webhook_secret_file`; exactly one is required. Hot-reloadable via `SIGHUP` (switches immediately with no dual-secret grace window). |
+| `bots[].webhook_secret_env`  | Environment variable name (`[A-Za-z_][A-Za-z0-9_]*`) holding the webhook secret; value is used verbatim and intentionally **not** trimmed. Mutually exclusive with `bots[].webhook_secret` and `bots[].webhook_secret_file`. Hot-reloadable via `SIGHUP`. |
+| `bots[].webhook_secret_file` | Path to a file (max 16 KiB) holding the webhook secret (trailing `\r`/`\n` trimmed; relative paths resolve from the config file's directory). Mutually exclusive with `bots[].webhook_secret` and `bots[].webhook_secret_env`. Re-read on `SIGHUP`. |
 | `bots[].rate_limit_per_minute` | Per-chat token-bucket quota (default `30`). Hot-reloadable via `SIGHUP`. |
 | `bots[].rate_limit_burst`    | Optional per-chat burst cap (`1`–`rate_limit_per_minute`). Defaults to `rate_limit_per_minute`. Hot-reloadable via `SIGHUP`. |
 | `bots[].global_rate_limit_per_minute` | Optional aggregate rate limit across all chats for this bot (min `1`). Checked after the per-chat bucket (a global rejection still consumes a per-chat token so one spamming chat cannot exhaust the bot's global bucket). Hot-reloadable via `SIGHUP`. |
 | `bots[].delivery_timeout_secs` | Optional per-bot downstream HTTP delivery timeout in seconds (`1`–`300`, default `25`). Async outbox delivery honors the full timeout; `POST /outbox/replay` runs synchronously under the 30s inbound request `TimeoutLayer`, so values `> 25` may return `504` on slow replays. Hot-reloadable via `SIGHUP`. |
 | `bots[].delivery_concurrency` | Optional per-bot override for `outbox.delivery_concurrency` (`1`–`64`). Restart required to take effect. |
 | `bots[].max_pending`         | Optional per-bot override for `outbox.max_pending` (min `1`). Hot-reloadable via `SIGHUP`. |
-| `bots[].downstream_secret`   | Optional unique per-bot shared secret (`32`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`) on every outbound attempt. Hot-reloadable via `SIGHUP`. |
+| `bots[].downstream_secret`   | Optional unique per-bot shared secret (`32`–`256` printable non-whitespace ASCII chars) to attach `X-Telegateway-Timestamp` and `X-Telegateway-Signature: sha256=<hex>` (HMAC-SHA256 over `"{bot_id}.{timestamp}.{update_id}.{raw_body}"`) on every outbound attempt. Mutually exclusive with `bots[].downstream_secret_env` and `bots[].downstream_secret_file`. Hot-reloadable via `SIGHUP`. |
+| `bots[].downstream_secret_env` | Optional environment variable name (`[A-Za-z_][A-Za-z0-9_]*`) holding the downstream HMAC secret; value is used verbatim and intentionally **not** trimmed. Mutually exclusive with `bots[].downstream_secret` and `bots[].downstream_secret_file`. Hot-reloadable via `SIGHUP`. |
+| `bots[].downstream_secret_file` | Optional path to a file (max 16 KiB) holding the downstream HMAC secret (trailing `\r`/`\n` trimmed; relative paths resolve from the config file's directory). Mutually exclusive with `bots[].downstream_secret` and `bots[].downstream_secret_env`. Re-read on `SIGHUP`. |
 | `bots[].allowed_updates`     | List of update types forwarded to Telegram `setWebhook` on startup (restart or manual `setWebhook` required to take effect). When unset, Telegram keeps previous setting; pass `[]` for Telegram defaults. Validated for `[a-z0-9_]` syntax; unrecognized names log a `WARN` on startup and are still forwarded for Bot API forward-compatibility (check logs for typos). |
+
+> **Secret whitespace note:** `*_file` sources strip trailing `\r` and `\n` characters (to accommodate editors and mounted secret files that end with a newline), whereas `*_env` values are intentionally **not** trimmed so accidental trailing whitespace or CRLF in an environment variable fails validation loudly.
 
 Set `RUST_LOG` to control log verbosity, e.g. `RUST_LOG=telegateway=debug`.
 
@@ -196,7 +206,10 @@ connections or interrupting in-flight outbox deliveries:
   and proxy settings (swapped together with bot configs as a single
   `RuntimeSnapshot`, with rate-limiter and circuit-breaker updates applied
   immediately after), and all configured TLS certificate/key files (`[tls]` and
-  any custom `[admin.tls]`).
+  any custom `[admin.tls]`). Secret sources (`*_file` and `*_env`) are
+  re-resolved on every `SIGHUP`, so rotating `webhook_secret_file` or
+  `downstream_secret_file` on disk takes effect without editing the TOML file
+  or restarting.
 - **Secret rotation caveat:** rotating `webhook_secret` via `SIGHUP` switches
   verification immediately with **no dual-secret grace window** — Telegram will
   receive `401` until `setWebhook` is re-run with the new secret.
@@ -205,9 +218,10 @@ connections or interrupting in-flight outbox deliveries:
   type/value mismatch literals redacted in both `Display` and `Debug` so inline
   secrets are never logged) and keeps the previous active configuration
   untouched. Validation includes `[tls]` and `[admin.tls]` certificate/key file
-  existence checks, so use atomic file replacement (rename) when rotating TLS
-  certs alongside `SIGHUP` to avoid a momentarily missing file rejecting the
-  reload.
+  existence checks and `*_file` / `*_env` secret resolution, so use atomic file
+  replacement (rename) when rotating TLS certs or secret files alongside
+  `SIGHUP` to avoid a momentarily missing or partially written file rejecting
+  the reload.
 - **Restart required:** changes to startup-only settings (`listen`, `outbox.*`,
   `circuit_breaker.*`, `admin.*` including `admin.tls` and `admin.metrics`,
   `otel.*`, `tls.*`, `public_url`, `auto_register`, and per-bot `bot_token`,

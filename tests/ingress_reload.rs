@@ -1421,3 +1421,157 @@ webhook_secret = "secret-v1"
         "expected closed breaker gauge in /metrics immediately after reload:\n{metrics_closed}"
     );
 }
+
+#[tokio::test]
+async fn reload_from_path_rereads_rotated_webhook_and_downstream_secret_files() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(axum::http::HeaderMap, String)>();
+    let downstream_router = Router::new().route(
+        "/webhook",
+        post(move |headers: axum::http::HeaderMap, body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send((headers, body));
+                "ok"
+            }
+        }),
+    );
+    let ds_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ds_url = format!("http://{}/webhook", ds_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(ds_listener, downstream_router).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("outbox.db");
+    let secrets_dir = dir.path().join("secrets");
+    std::fs::create_dir(&secrets_dir).unwrap();
+
+    let webhook_file = secrets_dir.join("webhook.secret");
+    let downstream_file = secrets_dir.join("downstream.secret");
+    let downstream_v1 = "downstream-secret-v1-0123456789abcdef";
+    let downstream_v2 = "downstream-secret-v2-fedcba9876543210";
+    std::fs::write(&webhook_file, "webhook-secret-v1\n").unwrap();
+    std::fs::write(&downstream_file, format!("{downstream_v1}\n")).unwrap();
+
+    let cfg_path = dir.path().join("config.toml");
+    let cfg_toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{}"
+
+[[bots]]
+id = "demo"
+downstream_url = "{ds_url}"
+webhook_secret_file = "secrets/webhook.secret"
+downstream_secret_file = "secrets/downstream.secret"
+"#,
+        db.display()
+    );
+    std::fs::write(&cfg_path, &cfg_toml).unwrap();
+
+    let cfg = config::load(&cfg_path).unwrap();
+    let built = app::build_router(cfg).await.unwrap();
+    let addr = serve_with_connect_info(built.router).await;
+    let client = reqwest::Client::new();
+
+    // v1 secrets active before rotation
+    let resp = client
+        .post(format!("http://{addr}/webhooks/demo"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "webhook-secret-v1")
+        .body(update_payload(1, 10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    built.dispatchers[0].drain_once().await;
+    let (h1, body1) = rx.recv().await.unwrap();
+    let ts1: i64 = h1
+        .get("x-telegateway-timestamp")
+        .expect("timestamp header before reload")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        h1.get("x-telegateway-signature").unwrap().to_str().unwrap(),
+        telegateway::outbox::sign_downstream_payload(downstream_v1, "demo", ts1, 1, &body1)
+    );
+
+    // Rotate ONLY the secret files on disk (config.toml is untouched) and hot-reload
+    std::fs::write(&webhook_file, "webhook-secret-v2\r\n").unwrap();
+    std::fs::write(&downstream_file, format!("{downstream_v2}\r\n")).unwrap();
+    let report = built.state.reload_from_path(&cfg_path).unwrap();
+    assert_eq!(report.updated_bots, vec!["demo".to_owned()]);
+
+    // Old webhook secret is rejected with 401
+    let resp = client
+        .post(format!("http://{addr}/webhooks/demo"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "webhook-secret-v1")
+        .body(update_payload(2, 10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // New webhook secret is accepted and outbound request is signed with rotated downstream_secret_file
+    let resp = client
+        .post(format!("http://{addr}/webhooks/demo"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "webhook-secret-v2")
+        .body(update_payload(2, 10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    built.dispatchers[0].drain_once().await;
+    let (h2, body2) = rx.recv().await.unwrap();
+    let ts2: i64 = h2
+        .get("x-telegateway-timestamp")
+        .expect("timestamp header after reload")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        h2.get("x-telegateway-signature").unwrap().to_str().unwrap(),
+        telegateway::outbox::sign_downstream_payload(downstream_v2, "demo", ts2, 2, &body2)
+    );
+
+    // Rotating a secret file to an invalid value fails reload cleanly and keeps v2 active
+    std::fs::write(&downstream_file, "too-short-rotated-secret\n").unwrap();
+    let err = built.state.reload_from_path(&cfg_path).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        matches!(err, config::ConfigError::Validation(_)),
+        "expected validation error, got: {err_msg}"
+    );
+    assert!(err_msg.contains("downstream_secret_file"), "{err_msg}");
+    assert!(!err_msg.contains("too-short-rotated-secret"), "{err_msg}");
+
+    let resp = client
+        .post(format!("http://{addr}/webhooks/demo"))
+        .header("content-type", "application/json")
+        .header("x-telegram-bot-api-secret-token", "webhook-secret-v2")
+        .body(update_payload(3, 10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    built.dispatchers[0].drain_once().await;
+    let (h3, body3) = rx.recv().await.unwrap();
+    let ts3: i64 = h3
+        .get("x-telegateway-timestamp")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        h3.get("x-telegateway-signature").unwrap().to_str().unwrap(),
+        telegateway::outbox::sign_downstream_payload(downstream_v2, "demo", ts3, 3, &body3)
+    );
+}
