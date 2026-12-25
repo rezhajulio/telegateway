@@ -22,10 +22,15 @@ curl -X POST localhost:8080/webhooks/echo-python \
 | `200`  | Accepted into the outbox (or duplicate / rate-limited). |
 | `400`  | Malformed update (missing `update_id`). |
 | `401`  | Wrong or missing webhook secret (verified before body parse). |
+| `403`  | Source IP rejected by the optional `[ingress]` CIDR allowlist (checked before body parse and secret verification; probes and admin routes are unaffected). |
 | `404`  | Unknown bot id. |
 | `503`  | Outbox unavailable, bot queue cap (`max_pending`) reached, or concurrency shed; Telegram retries. |
 
-Ingress validates the bot and secret before parsing the request body. The stored
+Ingress enforces the optional `[ingress]` source-IP CIDR allowlist first, then
+validates the bot and secret before parsing the request body. Rotating a bot's
+`webhook_secret` via `SIGHUP` switches verification immediately with no
+dual-secret grace window — Telegram will receive `401` until `setWebhook` is
+re-run with the new secret. The stored
 and forwarded payload is the original bytes Telegram sent (no re-serialization).
 Rate limiting keys on chat or, when absent, the sending user; duplicate updates
 are checked before the limiter consumes quota, and the limiter's memory is pruned

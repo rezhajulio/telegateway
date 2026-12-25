@@ -169,7 +169,7 @@ pub async fn replay(State(state): State<AppState>, body: Bytes) -> Response {
         replay = true,
         "replaying update"
     );
-    match deliver_payload(&state.http, bot, update_id, &payload).await {
+    match deliver_payload(&state.http, &bot, update_id, &payload).await {
         Ok(status) => {
             if let Some(attrs) = state.bot_attrs(&bot.id) {
                 crate::otel::metrics().updates_replayed.add(1, attrs);
@@ -360,7 +360,8 @@ pub async fn status(State(state): State<AppState>) -> Response {
         }
     };
 
-    let mut bot_ids: Vec<&String> = state.bots.keys().collect();
+    let snapshot = state.snapshot();
+    let mut bot_ids: Vec<&String> = snapshot.bots.keys().collect();
     bot_ids.sort();
 
     let bots = bot_ids

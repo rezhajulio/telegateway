@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Webhook ingress: validate the secret, rate-limit per chat, persist to
 //! the outbox, and answer Telegram.
+use std::net::SocketAddr;
+
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 
@@ -14,6 +17,61 @@ use crate::{metrics::RejectionReason, outbox::InsertOutcome, state::AppState, te
 /// Telegram's header carrying the webhook secret configured via `setWebhook`.
 const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 
+/// Middleware enforcing the optional `[ingress]` source-IP CIDR allowlist on
+/// `POST /webhooks/{bot_id}` before body reading, secret verification, rate
+/// limiting, or outbox insertion.
+///
+/// Reads the current [`crate::state::RuntimeSnapshot`]. If a `SIGHUP` reload
+/// swaps the snapshot after a request passes this middleware, the downstream
+/// [`webhook_handler`] reads the post-swap `BotConfig` (failing closed with
+/// `401` on secret mismatch).
+pub async fn require_allowed_ip(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let snapshot = state.snapshot();
+    let denied = if snapshot.ingress.is_enabled() {
+        let client_ip = snapshot.ingress.extract_client_ip(req.headers(), peer);
+        match client_ip {
+            Some(ip) if snapshot.ingress.allowlist.allows(ip) => None,
+            other => Some(other),
+        }
+    } else {
+        None
+    };
+    if let Some(client_ip) = denied {
+        let raw_bot_id = req.uri().path().strip_prefix("/webhooks/").unwrap_or("");
+        let bot_id = if (1..=64).contains(&raw_bot_id.len())
+            && raw_bot_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            raw_bot_id
+        } else {
+            "<invalid>"
+        };
+        match client_ip {
+            Some(ip) => tracing::warn!(
+                bot_id,
+                client_ip = %ip,
+                "rejected: source IP not in ingress allowlist"
+            ),
+            None => tracing::warn!(
+                bot_id,
+                client_ip = "unknown",
+                "rejected: source IP could not be determined for ingress allowlist"
+            ),
+        }
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    next.run(req).await
+}
+
 /// Receive a Telegram webhook update, apply admission policy, and persist it
 /// to the outbox. Delivery to the downstream bot happens asynchronously.
 ///
@@ -21,6 +79,7 @@ const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 /// - `200` for accepted, duplicate, or policy-rejected updates. Telegram
 ///   retries anything else, and retrying a rate-limited update only makes
 ///   the abuse worse.
+/// - `403` when the optional `[ingress]` source-IP allowlist rejects the caller.
 /// - `4xx` for malformed requests (unknown bot, bad secret, bad envelope).
 /// - `503` when the outbox is unavailable, so Telegram retries the delivery
 ///   later. A downed downstream bot no longer surfaces here: the dispatcher

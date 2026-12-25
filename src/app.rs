@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Router assembly: builds the axum router, the shared [`AppState`], and
 //! per-bot outbox dispatchers from the config.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
 
 use anyhow::Context;
 use axum::{
@@ -16,11 +20,12 @@ use tower::{limit::ConcurrencyLimitLayer, load_shed::LoadShedLayer};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
 use crate::{
-    config::Config,
+    config::{BotConfig, Config},
+    ingress::IngressPolicy,
     outbox::{CircuitBreaker, Dispatcher, Store},
     policy::AdmissionPolicy,
     routes,
-    state::AppState,
+    state::{AppState, RuntimeSnapshot, StartupConfig},
 };
 
 /// Everything `build_router` produces: the router plus the background
@@ -36,6 +41,8 @@ pub struct BuiltApp {
     pub store: Store,
     /// Admission policy for rate limiting and pruning.
     pub policy: AdmissionPolicy,
+    /// Shared gateway state, usable for live configuration reload (`SIGHUP`).
+    pub state: AppState,
 }
 
 /// Build the router and the per-bot outbox dispatchers.
@@ -47,12 +54,23 @@ pub struct BuiltApp {
 ///
 /// The request pipeline here processes:
 /// - All routes: tracing -> request timeout (504 Gateway Timeout after 30s).
-/// - Webhook & admin routes: body size limit (1 MiB) -> load shedding /
-///   concurrency limit (503 Service Unavailable when 512 in-flight requests
-///   are exceeded) -> admin auth (on admin routes) -> route handler.
+/// - Webhook routes: optional `[ingress]` source-IP allowlist (403 Forbidden)
+///   -> body size limit (1 MiB) -> load shedding / concurrency limit (503
+///   Service Unavailable when 512 in-flight requests are exceeded) -> route
+///   handler.
+/// - Admin routes: body size limit (1 MiB) -> load shedding / concurrency
+///   limit -> admin auth -> route handler.
 /// - Health probes (`/healthz`, `/readyz`) intentionally bypass the
-///   concurrency guard and load shedder so orchestrator liveness checks
-///   remain responsive under webhook traffic spikes.
+///   concurrency guard, load shedder, and webhook IP allowlist so orchestrator
+///   liveness checks remain responsive under webhook traffic spikes.
+///
+/// # Serving requirement for `[ingress]` allowlist
+///
+/// When the `[ingress]` source-IP allowlist is enabled (either at startup or
+/// later via `SIGHUP`), callers **must** serve `BuiltApp::router` with
+/// `router.into_make_service_with_connect_info::<std::net::SocketAddr>()`.
+/// Without `ConnectInfo<SocketAddr>`, peer addresses are unavailable and every
+/// webhook request fails closed with `403 Forbidden`.
 pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
     let max_delivery_timeout_secs = config
         .bots
@@ -72,6 +90,15 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
              and duplicated while still in flight"
         );
     }
+    if config.ingress.trust_proxy_headers
+        && !config.ingress.telegram_ip_allowlist
+        && config.ingress.allow_cidrs.is_empty()
+    {
+        tracing::warn!(
+            "ingress.trust_proxy_headers is true, but no IP allowlist is enabled \
+             (telegram_ip_allowlist is false and allow_cidrs is empty); setting has no effect"
+        );
+    }
     for (bot_id, update_type) in config.unknown_allowed_updates() {
         tracing::warn!(
             bot_id,
@@ -80,6 +107,22 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
              (check for typos — Telegram silently ignores unknown update types)"
         );
     }
+    let ingress_policy = IngressPolicy::from_config(&config.ingress)
+        .context("failed to build webhook ingress IP allowlist")?;
+    if ingress_policy.has_wildcard_allow_cidr() {
+        tracing::warn!(
+            "ingress.allow_cidrs contains a `/0` wildcard CIDR (e.g. `0.0.0.0/0` or `::/0`); \
+             matching all addresses of that IP family effectively disables source-IP filtering"
+        );
+    }
+    if ingress_policy.trust_proxy_headers && ingress_policy.has_wildcard_trusted_proxy() {
+        tracing::warn!(
+            "ingress.trusted_proxy_cidrs contains a `/0` wildcard CIDR while \
+             ingress.trust_proxy_headers is true; trusting all peers allows any direct \
+             caller to spoof forwarded IP headers"
+        );
+    }
+    let startup_config = Arc::new(StartupConfig::from_config(&config));
     let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
         .await
         .context("failed to open outbox database")?;
@@ -93,38 +136,6 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
     let metrics = Arc::new(crate::metrics::MetricsRegistry::new(
         config.bots.iter().map(|b| b.id.clone()),
     ));
-    let mut notifies = HashMap::new();
-    let mut breakers = HashMap::new();
-    let mut dispatchers = Vec::new();
-    for bot in &config.bots {
-        let notify = Arc::new(Notify::new());
-        notifies.insert(bot.id.clone(), notify.clone());
-        let breaker = CircuitBreaker::new(
-            bot.id.clone(),
-            config.circuit_breaker.failure_threshold,
-            Duration::from_secs(config.circuit_breaker.cooldown_secs),
-            Duration::from_secs(config.circuit_breaker.max_cooldown_secs),
-        );
-        let dispatcher = Arc::new(
-            Dispatcher::new(
-                store.clone(),
-                http.clone(),
-                bot.clone(),
-                config.outbox.max_attempts,
-                Duration::from_millis(config.outbox.poll_interval_ms),
-                notify,
-                breaker,
-            )
-            .with_concurrency(
-                bot.delivery_concurrency
-                    .unwrap_or(config.outbox.delivery_concurrency),
-            )
-            .with_metrics_registry(Arc::clone(&metrics)),
-        );
-        breakers.insert(bot.id.clone(), dispatcher.breaker_handle());
-        dispatchers.push(dispatcher);
-    }
-
     let policy = AdmissionPolicy::new(&config.bots);
     let admin_listen = config.admin.as_ref().and_then(|a| a.listen.clone());
     let admin_has_tls = config.admin_tls().is_some();
@@ -139,20 +150,68 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .iter()
         .map(|b| (b.id.clone(), crate::otel::BotRejectionAttrs::new(&b.id)))
         .collect();
-    let bots: HashMap<String, _> = config.bots.into_iter().map(|b| (b.id.clone(), b)).collect();
-    let state = AppState {
-        policy: policy.clone(),
-        bots: Arc::new(bots),
+    let bot_arcs: Vec<Arc<BotConfig>> = config.bots.into_iter().map(Arc::new).collect();
+    let bots_map: HashMap<String, Arc<BotConfig>> = bot_arcs
+        .iter()
+        .map(|b| (b.id.clone(), Arc::clone(b)))
+        .collect();
+    let shared_runtime = Arc::new(RwLock::new(Arc::new(RuntimeSnapshot {
+        bots: bots_map,
+        ingress: ingress_policy,
+    })));
+
+    let mut notifies = HashMap::new();
+    let mut breakers = HashMap::new();
+    let mut breaker_resets = HashMap::new();
+    let mut dispatchers = Vec::new();
+    for bot in bot_arcs {
+        let notify = Arc::new(Notify::new());
+        notifies.insert(bot.id.clone(), notify.clone());
+        let breaker = Arc::new(Mutex::new(CircuitBreaker::new(
+            bot.id.clone(),
+            config.circuit_breaker.failure_threshold,
+            Duration::from_secs(config.circuit_breaker.cooldown_secs),
+            Duration::from_secs(config.circuit_breaker.max_cooldown_secs),
+        )));
+        let breaker_reset = Arc::new(Notify::new());
+        breaker_resets.insert(bot.id.clone(), Arc::clone(&breaker_reset));
+        let concurrency = bot
+            .delivery_concurrency
+            .unwrap_or(config.outbox.delivery_concurrency);
+        let dispatcher = Arc::new(
+            Dispatcher::new_with_shared_runtime(
+                store.clone(),
+                http.clone(),
+                Arc::clone(&bot),
+                Arc::clone(&shared_runtime),
+                config.outbox.max_attempts,
+                Duration::from_millis(config.outbox.poll_interval_ms),
+                notify,
+                breaker,
+                breaker_reset,
+            )
+            .with_concurrency(concurrency)
+            .with_metrics_registry(Arc::clone(&metrics)),
+        );
+        breakers.insert(bot.id.clone(), dispatcher.breaker_handle());
+        dispatchers.push(dispatcher);
+    }
+
+    let state = AppState::new(
+        shared_runtime,
+        policy.clone(),
         http,
-        store: store.clone(),
-        notifies: Arc::new(notifies),
-        breakers: Arc::new(breakers),
-        bot_attrs: Arc::new(bot_attrs),
-        bot_rejection_attrs: Arc::new(bot_rejection_attrs),
+        store.clone(),
+        Arc::new(notifies),
+        Arc::new(breakers),
+        Arc::new(breaker_resets),
+        Arc::new(bot_attrs),
+        Arc::new(bot_rejection_attrs),
         metrics,
-        admin_token: config.admin.map(|a| a.token),
-        max_pending: config.outbox.max_pending,
-    };
+        config.admin.map(|a| a.token),
+        config.outbox.max_pending,
+        startup_config,
+    );
 
     let base_middleware = tower::ServiceBuilder::new()
         .layer(TraceLayer::new_for_http())
@@ -175,7 +234,11 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
 
     let webhook_routes = Router::new()
         .route("/webhooks/{bot_id}", post(routes::webhook::webhook_handler))
-        .layer(make_guard());
+        .layer(make_guard())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            routes::webhook::require_allowed_ip,
+        ));
 
     let build_admin_routes = |state: &AppState, enable_metrics: bool| {
         let mut r = Router::new()
@@ -213,7 +276,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
             let public_router = probe_routes
                 .merge(webhook_routes)
                 .layer(base_middleware)
-                .with_state(state);
+                .with_state(state.clone());
             (public_router, Some(admin_router))
         }
         None => {
@@ -232,7 +295,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
                 );
                 router = router.merge(build_admin_routes(&state, admin_metrics));
             }
-            let router = router.layer(base_middleware).with_state(state);
+            let router = router.layer(base_middleware).with_state(state.clone());
             (router, None)
         }
     };
@@ -243,6 +306,7 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         dispatchers,
         store,
         policy,
+        state,
     })
 }
 

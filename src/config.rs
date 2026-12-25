@@ -44,6 +44,9 @@ pub struct Config {
     /// process and every instrument is a no-op.
     #[serde(default)]
     pub otel: Option<OtelConfig>,
+    /// Webhook ingress source-IP allowlist settings.
+    #[serde(default)]
+    pub ingress: IngressConfig,
 }
 
 /// Default downstream HTTP delivery timeout in seconds when
@@ -158,7 +161,7 @@ pub struct TlsConfig {
 }
 
 /// Durable outbox settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutboxConfig {
     /// SQLite file holding the outbox. Created on first start.
@@ -252,7 +255,7 @@ fn default_delivered_retention_days() -> u64 {
 }
 
 /// Circuit breaker settings, applied per downstream bot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Consecutive delivery failures that trip the breaker.
@@ -336,7 +339,7 @@ impl<'de> Deserialize<'de> for AdminTlsConfig {
 
 /// Admin API settings. The token guards `/outbox`, `/outbox/replay`,
 /// `/outbox/requeue`, `/status`, and (when enabled) `/metrics`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Bearer token checked against the `Authorization` header.
@@ -384,7 +387,7 @@ impl fmt::Debug for AdminConfig {
 }
 
 /// OpenTelemetry export settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtelConfig {
     /// OTLP/HTTP collector base URL, e.g. "http://localhost:4318".
@@ -399,18 +402,95 @@ fn default_otel_service_name() -> String {
     "telegateway".to_owned()
 }
 
+/// Reverse-proxy forwarding header inspected when `ingress.trust_proxy_headers`
+/// is enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyHeader {
+    /// Inspect only `X-Forwarded-For` (rightmost comma-separated entry).
+    #[default]
+    XForwardedFor,
+    /// Inspect only `X-Real-IP`.
+    XRealIp,
+}
+
+/// Webhook ingress source-IP filtering settings.
+///
+/// Applied only to `POST /webhooks/{bot_id}`; probes (`/healthz`, `/readyz`)
+/// and admin routes are never filtered by this allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressConfig {
+    /// Restrict webhook ingress to Telegram's official published webhook
+    /// subnets (`149.154.160.0/20`, `91.108.4.0/22`).
+    #[serde(default)]
+    pub telegram_ip_allowlist: bool,
+    /// Additional IPv4 or IPv6 CIDR blocks allowed to call webhook routes.
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    /// Trust the configured `proxy_header` when the TCP peer belongs to
+    /// `trusted_proxy_cidrs`. Requires non-empty `trusted_proxy_cidrs`.
+    #[serde(default)]
+    pub trust_proxy_headers: bool,
+    /// IPv4 or IPv6 CIDR blocks of reverse proxies whose forwarding headers are
+    /// trusted when `trust_proxy_headers` is `true`. Must be non-empty when
+    /// `trust_proxy_headers` is `true`.
+    #[serde(default)]
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// Which forwarding header to inspect when `trust_proxy_headers` is `true`
+    /// (`"x-forwarded-for"` or `"x-real-ip"`). Defaults to `"x-forwarded-for"`.
+    #[serde(default)]
+    pub proxy_header: ProxyHeader,
+}
+
 /// Everything that can go wrong while loading configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file could not be read.
     #[error("cannot read config file: {0}")]
     Io(#[from] std::io::Error),
-    /// The file is not valid TOML.
+    /// The file is not valid TOML. Stores a pre-formatted, snippet-free
+    /// diagnostic so neither `Display` nor `Debug` can leak inline secrets.
     #[error("cannot parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(String),
     /// The TOML parsed but the values don't make sense.
     #[error("invalid configuration: {0}")]
     Validation(String),
+}
+
+impl From<toml::de::Error> for ConfigError {
+    fn from(err: toml::de::Error) -> Self {
+        Self::Parse(format_toml_parse_error(&err))
+    }
+}
+
+/// Format a TOML parse error without rendering the offending source line or
+/// literal values from type/value mismatch messages, so typos on lines
+/// containing inline secrets cannot leak secret values through `Display` or
+/// `Debug`.
+fn format_toml_parse_error(err: &toml::de::Error) -> String {
+    let msg = sanitize_toml_error_message(err.message());
+    match err.span() {
+        Some(span) => format!("{msg} (at byte offset {})", span.start),
+        None => msg,
+    }
+}
+
+/// Scrub literal values from serde `invalid type:` / `invalid value:`
+/// diagnostics while preserving key names in `unknown field` and
+/// `missing field` errors.
+fn sanitize_toml_error_message(msg: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        if let Some(pos) = msg.find(prefix) {
+            let before = &msg[..pos + prefix.len()];
+            let after = &msg[pos + prefix.len()..];
+            return match after.find(", expected ") {
+                Some(exp_pos) => format!("{before}<redacted>{}", &after[exp_pos..]),
+                None => format!("{before}<redacted>"),
+            };
+        }
+    }
+    msg.to_owned()
 }
 
 /// Load and validate the configuration file.
@@ -426,7 +506,8 @@ pub fn load_from_str(text: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-fn validate(config: &Config) -> Result<(), ConfigError> {
+/// Validate a parsed [`Config`].
+pub fn validate(config: &Config) -> Result<(), ConfigError> {
     let top_addr = config.listen.parse::<SocketAddr>().map_err(|e| {
         ConfigError::Validation(format!("`listen` is not a valid socket address: {e}"))
     })?;
@@ -691,6 +772,8 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         validate_tls_files("tls", tls)?;
     }
 
+    crate::ingress::IngressPolicy::from_config(&config.ingress)?;
+
     Ok(())
 }
 
@@ -868,13 +951,31 @@ rate_limit_per_minute = 30
                     valid_toml()
                 ),
             ),
+            (
+                "allow_cidr",
+                format!(
+                    "{}\n[ingress]\nallow_cidr = [\"127.0.0.1/32\"]\n",
+                    valid_toml()
+                ),
+            ),
+            (
+                "trusted_proxy_cidr",
+                format!(
+                    "{}\n[ingress]\ntrusted_proxy_cidr = [\"127.0.0.1/32\"]\n",
+                    valid_toml()
+                ),
+            ),
+            (
+                "proxy_headr",
+                format!("{}\n[ingress]\nproxy_headr = \"x-real-ip\"\n", valid_toml()),
+            ),
         ];
 
         for (field, toml_text) in cases {
             let err = load_from_str(&toml_text)
                 .expect_err(&format!("expected unknown field `{field}` to fail"));
             assert!(
-                matches!(&err, ConfigError::Parse(e) if e.message().contains(&format!("unknown field `{field}`"))),
+                matches!(&err, ConfigError::Parse(msg) if msg.contains(&format!("unknown field `{field}`"))),
                 "unexpected error for `{field}`: {err}"
             );
         }
@@ -1560,7 +1661,7 @@ downstream_secret = "downstream-hmac-secret-value-98765"
         );
         let err = load_from_str(&unknown).unwrap_err();
         assert!(
-            matches!(&err, ConfigError::Parse(e) if e.message().contains("unknown field `cert_paht`")),
+            matches!(&err, ConfigError::Parse(msg) if msg.contains("unknown field `cert_paht`")),
             "expected field-level unknown field error for [admin.tls], got: {err}"
         );
 
@@ -1571,7 +1672,7 @@ downstream_secret = "downstream-hmac-secret-value-98765"
         );
         let err = load_from_str(&missing_key).unwrap_err();
         assert!(
-            matches!(&err, ConfigError::Parse(e) if e.message().contains("missing field `key_path`")),
+            matches!(&err, ConfigError::Parse(msg) if msg.contains("missing field `key_path`")),
             "expected missing field error for [admin.tls], got: {err}"
         );
 
@@ -1582,7 +1683,7 @@ downstream_secret = "downstream-hmac-secret-value-98765"
         );
         let err = load_from_str(&wrong_type).unwrap_err();
         assert!(
-            matches!(&err, ConfigError::Parse(e) if e.message().contains("a boolean or a TLS table")),
+            matches!(&err, ConfigError::Parse(msg) if msg.contains("a boolean or a TLS table")),
             "expected expecting-message error for admin.tls wrong type, got: {err}"
         );
     }
@@ -1648,7 +1749,7 @@ downstream_secret = "downstream-hmac-secret-value-98765"
         );
         let err = load_from_str(&typo_text).expect_err("unknown field in [admin] must fail");
         assert!(
-            matches!(&err, ConfigError::Parse(e) if e.message().contains("unknown field `metric`")),
+            matches!(&err, ConfigError::Parse(msg) if msg.contains("unknown field `metric`")),
             "unexpected error: {err}"
         );
     }
@@ -1786,9 +1887,191 @@ downstream_secret = "downstream-hmac-secret-value-98765"
             let text = format!("{}\n{line}\n", valid_toml());
             let err = load_from_str(&text).unwrap_err();
             assert!(
-                matches!(&err, ConfigError::Parse(e) if e.message().contains(&format!("unknown field `{typo}`"))),
+                matches!(&err, ConfigError::Parse(msg) if msg.contains(&format!("unknown field `{typo}`"))),
                 "unexpected error for `{typo}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn defaults_ingress_config_when_absent() {
+        let config = load_from_str(valid_toml()).unwrap();
+        assert_eq!(config.ingress, IngressConfig::default());
+        assert!(!config.ingress.telegram_ip_allowlist);
+        assert!(config.ingress.allow_cidrs.is_empty());
+        assert!(!config.ingress.trust_proxy_headers);
+        assert!(config.ingress.trusted_proxy_cidrs.is_empty());
+        assert_eq!(config.ingress.proxy_header, ProxyHeader::XForwardedFor);
+    }
+
+    #[test]
+    fn parses_valid_ingress_config() {
+        let text = format!(
+            "{}\n[ingress]\ntelegram_ip_allowlist = true\nallow_cidrs = [\"10.0.0.0/8\", \"2001:db8::/32\"]\ntrust_proxy_headers = true\ntrusted_proxy_cidrs = [\"127.0.0.1/32\", \"::1/128\"]\nproxy_header = \"x-real-ip\"\n",
+            valid_toml()
+        );
+        let config = load_from_str(&text).unwrap();
+        assert!(config.ingress.telegram_ip_allowlist);
+        assert_eq!(
+            config.ingress.allow_cidrs,
+            vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()]
+        );
+        assert!(config.ingress.trust_proxy_headers);
+        assert_eq!(
+            config.ingress.trusted_proxy_cidrs,
+            vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()]
+        );
+        assert_eq!(config.ingress.proxy_header, ProxyHeader::XRealIp);
+    }
+
+    #[test]
+    fn rejects_invalid_ingress_cidr() {
+        let text = format!(
+            "{}\n[ingress]\nallow_cidrs = [\"149.154.160.0/99\"]\n",
+            valid_toml()
+        );
+        let err = load_from_str(&text).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("149.154.160.0/99")),
+            "expected validation error naming invalid CIDR, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_trust_proxy_headers_without_trusted_proxy_cidrs() {
+        let text = format!(
+            "{}\n[ingress]\ntelegram_ip_allowlist = true\ntrust_proxy_headers = true\n",
+            valid_toml()
+        );
+        let err = load_from_str(&text).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("trusted_proxy_cidrs")),
+            "expected validation error requiring trusted_proxy_cidrs, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_trusted_proxy_cidr_even_when_trust_proxy_headers_false() {
+        let text = format!(
+            "{}\n[ingress]\ntrusted_proxy_cidrs = [\"not-a-cidr\"]\n",
+            valid_toml()
+        );
+        let err = load_from_str(&text).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation(msg) if msg.contains("trusted_proxy_cidrs") && msg.contains("not-a-cidr")),
+            "expected validation error naming invalid trusted_proxy_cidrs entry, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_proxy_header_variant() {
+        let text = format!(
+            "{}\n[ingress]\nproxy_header = \"forwarded\"\n",
+            valid_toml()
+        );
+        let err = load_from_str(&text).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(_)),
+            "expected parse error for invalid proxy_header variant, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_error_display_and_debug_do_not_leak_inline_secrets() {
+        let bad_toml = r#"
+listen = "127.0.0.1:8080"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "never-leak-on-reload" bad_token
+"#;
+        let err = load_from_str(bad_toml).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Parse(_)),
+            "expected ConfigError::Parse, got: {err}"
+        );
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("never-leak-on-reload"),
+            "parse error Display leaked secret: {display}"
+        );
+        assert!(
+            !debug.contains("never-leak-on-reload"),
+            "parse error Debug leaked secret: {debug}"
+        );
+        assert!(
+            display.contains("cannot parse config file:"),
+            "unexpected Display format: {display}"
+        );
+        assert!(
+            std::error::Error::source(&err).is_none(),
+            "ConfigError::Parse should not expose raw toml::de::Error as source()"
+        );
+        let anyhow_err = anyhow::Error::from(err);
+        let anyhow_debug = format!("{anyhow_err:?}");
+        let anyhow_alt = format!("{anyhow_err:#}");
+        assert!(
+            !anyhow_debug.contains("never-leak-on-reload"),
+            "anyhow Debug leaked secret: {anyhow_debug}"
+        );
+        assert!(
+            !anyhow_alt.contains("never-leak-on-reload"),
+            "anyhow alternate Display leaked secret: {anyhow_alt}"
+        );
+    }
+
+    #[test]
+    fn parse_error_sanitizes_type_mismatch_literals_in_display_and_debug() {
+        let numeric_secret_toml = r#"
+listen = "127.0.0.1:8080"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = 9876543210
+"#;
+        let err = load_from_str(numeric_secret_toml).unwrap_err();
+        assert!(matches!(&err, ConfigError::Parse(_)));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("9876543210") && !debug.contains("9876543210"),
+            "numeric literal leaked: display={display} debug={debug}"
+        );
+        assert!(
+            display.contains("invalid type: <redacted>, expected"),
+            "expected sanitized invalid type diagnostic, got: {display}"
+        );
+
+        let string_secret_toml = r#"
+listen = "127.0.0.1:8080"
+
+[outbox]
+max_pending = "never-leak-string-secret"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "valid-secret"
+"#;
+        let err = load_from_str(string_secret_toml).unwrap_err();
+        assert!(matches!(&err, ConfigError::Parse(_)));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("never-leak-string-secret")
+                && !debug.contains("never-leak-string-secret"),
+            "string literal leaked: display={display} debug={debug}"
+        );
+        assert!(
+            !display.contains("valid-secret") && !debug.contains("valid-secret"),
+            "sibling inline secret leaked: display={display} debug={debug}"
+        );
+        assert!(
+            display.contains("invalid type: <redacted>, expected"),
+            "expected sanitized invalid type diagnostic, got: {display}"
+        );
     }
 }

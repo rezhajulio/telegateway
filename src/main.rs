@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
+use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use telegateway::{app, config, otel, outbox, register};
 use tokio::sync::watch;
@@ -50,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
             .init(),
     };
 
-    let run_res = run_gateway(cfg).await;
+    let run_res = run_gateway(cfg, cli.config).await;
 
     // Flush pending telemetry before exit. Run on a blocking thread so the
     // synchronous OTLP flush does not stall a Tokio worker thread.
@@ -58,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
     run_res
 }
 
-async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
+async fn run_gateway(cfg: config::Config, config_path: PathBuf) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let built = app::build_router(cfg.clone())
@@ -171,6 +172,7 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
     let router = built.router;
     let admin_router = built.admin_router;
     let store = built.store.clone();
+    let state = built.state.clone();
 
     let addr: SocketAddr = cfg
         .listen
@@ -178,12 +180,13 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         .context("invalid `listen` address in config")?;
 
     // Load TLS configurations for main and dedicated admin listeners.
-    let mut tls_reload_targets = Vec::new();
+    #[cfg(unix)]
+    let mut tls_reload_targets: Vec<TlsReloadTarget> = Vec::new();
     let main_rustls_config = if let Some(tls) = &cfg.tls {
-        let r_cfg =
-            axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
-                .await
-                .context("failed to load TLS certificate/key")?;
+        let r_cfg = RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
+            .await
+            .context("failed to load TLS certificate/key")?;
+        #[cfg(unix)]
         tls_reload_targets.push(TlsReloadTarget {
             label: "main",
             rustls_config: r_cfg.clone(),
@@ -205,12 +208,10 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("admin.tls = true requires top-level [tls]"))?,
             ),
             Some(config::AdminTlsConfig::Custom(tls)) => {
-                let r_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
-                    &tls.cert_path,
-                    &tls.key_path,
-                )
-                .await
-                .context("failed to load admin TLS certificate/key")?;
+                let r_cfg = RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
+                    .await
+                    .context("failed to load admin TLS certificate/key")?;
+                #[cfg(unix)]
                 tls_reload_targets.push(TlsReloadTarget {
                     label: "admin",
                     rustls_config: r_cfg.clone(),
@@ -250,7 +251,11 @@ async fn run_gateway(cfg: config::Config) -> anyhow::Result<()> {
         None
     };
 
-    spawn_sighup_reload(tls_reload_targets, shutdown_rx.clone());
+    // Always install SIGHUP reload handler on Unix (config hot-reload + optional TLS reload).
+    #[cfg(unix)]
+    spawn_sighup_reload(state, config_path, tls_reload_targets, shutdown_rx.clone());
+    #[cfg(not(unix))]
+    let _ = (state, config_path);
 
     // Spawn servers as tasks so `tokio::select!` does not drop them before
     // `shutdown_tx` triggers graceful drain.
@@ -446,83 +451,115 @@ async fn serve_router(
             axum_server::from_tcp_rustls(std_listener, rc)
                 .with_context(|| format!("failed to create {name} https server"))?
                 .handle(handle)
-                .serve(router.into_make_service())
+                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                 .await
                 .with_context(|| format!("{name} https server failed"))?;
         }
         None => {
             tracing::info!(%addr, server = name, "listening (http)");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(wait_shutdown)
-                .await
-                .with_context(|| format!("{name} http server failed"))?;
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(wait_shutdown)
+            .await
+            .with_context(|| format!("{name} http server failed"))?;
         }
     }
     Ok(())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
 struct TlsReloadTarget {
     label: &'static str,
-    rustls_config: axum_server::tls_rustls::RustlsConfig,
+    rustls_config: RustlsConfig,
     cert_path: String,
     key_path: String,
 }
 
-fn spawn_sighup_reload(targets: Vec<TlsReloadTarget>, mut shutdown_rx: watch::Receiver<bool>) {
-    if targets.is_empty() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        tokio::spawn(async move {
-            let mut sighup = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::hangup(),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to install SIGHUP handler for TLS reload");
-                    return;
-                }
-            };
-            loop {
-                tokio::select! {
-                    sig = sighup.recv() => {
-                        if sig.is_none() {
-                            break;
+#[cfg(unix)]
+fn spawn_sighup_reload(
+    state: telegateway::state::AppState,
+    config_path: PathBuf,
+    tls_targets: Vec<TlsReloadTarget>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    // Register the SIGHUP listener synchronously before serving starts so
+    // an immediate SIGHUP right after startup is never missed.
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to install SIGHUP handler for live reload");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                sig = sighup.recv() => {
+                    if sig.is_none() {
+                        break;
+                    }
+                    tracing::info!(
+                        path = %config_path.display(),
+                        "received SIGHUP; reloading configuration"
+                    );
+                    let state_for_reload = state.clone();
+                    let path_for_reload = config_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        state_for_reload.reload_from_path(&path_for_reload)
+                    })
+                    .await
+                    {
+                        Ok(Ok(_report)) => {}
+                        Ok(Err(e)) => {
+                            tracing::error!(
+                                path = %config_path.display(),
+                                error = %e,
+                                "failed to reload configuration; retaining existing config"
+                            );
                         }
-                        tracing::info!("received SIGHUP; reloading TLS certificate and key");
-                        for target in &targets {
-                            match target
-                                .rustls_config
-                                .reload_from_pem_file(&target.cert_path, &target.key_path)
-                                .await
-                            {
-                                Ok(()) => tracing::info!(
+                        Err(e) => {
+                            tracing::error!(
+                                path = %config_path.display(),
+                                error = %e,
+                                "config reload task failed; retaining existing config"
+                            );
+                        }
+                    }
+
+                    for target in &tls_targets {
+                        tracing::info!(
+                            server = target.label,
+                            "reloading TLS certificate and key"
+                        );
+                        match target
+                            .rustls_config
+                            .reload_from_pem_file(&target.cert_path, &target.key_path)
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
                                     server = target.label,
                                     "TLS certificate and key successfully reloaded"
-                                ),
-                                Err(e) => {
-                                    tracing::error!(
-                                        server = target.label,
-                                        error = %e,
-                                        "failed to reload TLS cert/key; retaining old cert"
-                                    )
-                                }
+                                );
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    server = target.label,
+                                    error = %e,
+                                    "failed to reload TLS cert/key; retaining old cert"
+                                );
                             }
                         }
                     }
-                    () = wait_for_shutdown(&mut shutdown_rx) => {
-                        break;
-                    }
+                }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
                 }
             }
-        });
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (targets, shutdown_rx);
-    }
+        }
+    });
 }
 
 /// Resolve when the process should shut down: SIGTERM or SIGINT on Unix,

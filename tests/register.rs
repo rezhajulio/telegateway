@@ -97,6 +97,7 @@ async fn register_all_skips_bots_without_token() {
         circuit_breaker: Default::default(),
         admin: None,
         otel: None,
+        ingress: Default::default(),
     };
     register_all_with_delay(&config, &base, Duration::from_millis(1)).await;
 

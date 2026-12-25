@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `admin.tls = true` to require inheriting `[tls]`, or configure `[admin.tls]`
   with dedicated `cert_path` and `key_path` (also reloaded on `SIGHUP`).
 - `Config::admin_tls` and `AdminConfig::resolve_tls` helpers, plus
-  `PartialEq`/`Eq` derives on `TlsConfig`.
+  `PartialEq`/`Eq` derives on `TlsConfig` and `AdminConfig`.
 - Cursor pagination on `GET /outbox` via the optional `before_id` query parameter
   (backed by `Store::list_before`), keeping `Store::list` backwards compatible.
 - `POST /outbox/requeue` (backed by `Store::requeue_dead`, returning the
@@ -58,16 +58,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"{bot_id}.{timestamp}.{update_id}.{raw_body}"` on every outbound delivery
   attempt and `/outbox/replay`, plus `outbox::sign_downstream_payload` and
   `config::DEFAULT_DELIVERY_TIMEOUT_SECS`.
+- Optional `[ingress]` webhook source-IP CIDR allowlist (`ingress` module with
+  pure-`std` `IpCidr`, `IpAllowlist`, `IngressPolicy`, and
+  `TELEGRAM_WEBHOOK_CIDRS`), enforced only on `POST /webhooks/{bot_id}` before
+  body reading, secret validation, rate limiting, or outbox persistence.
+  Supports IPv4, IPv6, dual-stack IPv4-mapped IPv6 (`::ffff:a.b.c.d`), and
+  reverse-proxy forwarding header extraction (`ingress.proxy_header` set to
+  `"x-forwarded-for"` or `"x-real-ip"`, with no cross-header fallback) gated on
+  authenticating the TCP peer against `ingress.trusted_proxy_cidrs` whenever
+  `ingress.trust_proxy_headers = true`.
+- Unified `SIGHUP` live configuration hot-reload on Unix (always active, with or
+  without `[tls]`): swaps per-bot `webhook_secret`, `downstream_url`
+  (immediately resetting the bot's circuit breaker, syncing OTel/Prometheus
+  breaker gauges to `0`, and waking cooldown sleeps for fast failover),
+  `downstream_secret`, `delivery_timeout_secs`, `max_pending`,
+  `rate_limit_per_minute`, `rate_limit_burst`, `global_rate_limit_per_minute`,
+  and `[ingress]` settings without dropping connections or in-flight deliveries,
+  alongside reloading all configured TLS certificate/key targets (`[tls]` and
+  any custom `[admin.tls]`). Invalid configs fail closed (with TOML source lines
+  stripped and serde type/value mismatch literals scrubbed from both `Display`
+  and `Debug` so inline secrets are never logged) and retain the active
+  configuration; startup-only changes (including `admin.tls`, `admin.metrics`,
+  and per-bot `bot_token`, `allowed_updates`, and `delivery_concurrency`) and
+  added/removed bot IDs emit warnings and report in `ReloadReport`.
+- `AppState::reload_from_config`, `AppState::reload_from_path`,
+  `AppState::snapshot`, `AppState::ingress`, `state::RuntimeSnapshot`,
+  `state::ReloadReport`, `state::StartupConfig`, `config::validate`,
+  `config::IngressConfig`, `config::ProxyHeader`,
+  `IpAllowlist::has_wildcard_cidr`,
+  `IngressPolicy::has_wildcard_trusted_proxy`, `CircuitBreaker::reset`,
+  `BreakerHandle::reset`, `AdmissionPolicy::update_bot_limits`,
+  `Dispatcher::new_with_shared_runtime`, and
+  `routes::webhook::require_allowed_ip`.
 
 ### Changed
 
+- **Breaking:** `Config` added a public `ingress: IngressConfig` field;
+  library callers constructing `Config` literally must supply it.
+- **Breaking:** `ConfigError::Parse` now stores a pre-formatted, sanitized
+  `String` instead of `toml::de::Error`, stripping TOML source snippets and
+  scrubbing literal values from `invalid type:` / `invalid value:` diagnostics
+  so neither `Display` nor `Debug` can leak inline secrets.
 - **Breaking:** `AdminConfig` added public fields `tls: Option<AdminTlsConfig>`
   and `metrics: bool` (defaults to `false` in TOML); library callers
   constructing `AdminConfig` literally must supply them.
-- **Breaking:** `AppState` added public fields `breakers` (plus
-  `AppState::breaker(&self, id)` helper), `metrics: Arc<MetricsRegistry>`, and
-  `bot_rejection_attrs: Arc<HashMap<String, BotRejectionAttrs>>`; library
-  callers constructing `AppState` literally must supply them.
+- **Breaking:** `AppState::bots` was replaced by an atomic
+  `runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>` holding both bot configs and
+  `IngressPolicy`, `AppState::bot(&self, id)` now returns
+  `Option<Arc<BotConfig>>`, and `AppState` added public fields `breakers` (plus
+  `AppState::breaker(&self, id)` helper), `breaker_resets`, `metrics: Arc<MetricsRegistry>`,
+  `bot_rejection_attrs: Arc<HashMap<String, BotRejectionAttrs>>`, and
+  `startup_config`, plus a private reload lock.
+- **Breaking:** `BuiltApp` added a public `state: AppState` field.
 - **Breaking:** `routes::admin::ListQuery` added a public `before_id: Option<i64>`
   field and `#[serde(deny_unknown_fields)]` so unknown query parameters on
   `GET /outbox` return `400 Bad Request` instead of being silently ignored;
@@ -80,9 +122,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `delivery_concurrency`, `max_pending`, `downstream_secret`); library callers
   constructing `BotConfig` literally must supply them (existing TOML configs
   continue to work unchanged via `#[serde(default)]`).
-- `app::build_router` now checks `outbox.in_flight_max_age_secs` against the
-  maximum effective delivery timeout across all configured bots when emitting
-  the startup warning.
+- `app::build_router` (and `AppState::reload_from_config`) checks
+  `outbox.in_flight_max_age_secs` against the effective downstream delivery
+  timeout across configured bots when emitting the warning.
+- Main and admin HTTP/HTTPS listeners in the `telegateway` binary now serve
+  with `into_make_service_with_connect_info::<SocketAddr>()` so peer addresses
+  are available to the ingress IP allowlist.
 
 ## [0.3.0] - 2026-12-24
 
