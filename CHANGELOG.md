@@ -98,6 +98,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the config file's parent directory; inline/`*_env`/`*_file` sources are
   mutually exclusive; `SIGHUP` hot-reload re-resolves rotated `*_file` and
   `*_env` secrets).
+- CLI utility subcommands on `telegateway` (preserving default server mode when
+  invoked without a subcommand, with global `--config` accepted before or after
+  any subcommand and falling back to the `TELEGATEWAY_CONFIG` environment
+  variable before `./config.toml` for both the server and all subcommands):
+  - `telegateway check`: validates configuration (including `*_env`/`*_file`
+    secret resolution) and parses both `[tls]` and custom `[admin.tls]` PEM
+    files, printing non-fatal config warnings (unrecognized `allowed_updates`,
+    `outbox.in_flight_max_age_secs` vs maximum effective bot
+    `delivery_timeout_secs`, public or non-loopback plaintext `admin.listen`,
+    and `[ingress]` proxy/wildcard warnings) to `stderr` and a redacted summary
+    to `stdout`.
+  - `telegateway healthcheck`: probes `/healthz` (or `/readyz` with `--ready`)
+    derived from config `listen` + `[tls]`, or an explicit `--url` (with
+    optional `--timeout-secs` and `--insecure`).
+  - `telegateway register`: one-shot Telegram `setWebhook` registration for
+    bots with a `bot_token` (or `bot_token_env`/`bot_token_file`) without
+    starting the HTTP server (supports `--api-base` override and exits non-zero
+    if any registration fails).
+- `register::register_all_with_report`, `register::RegisterReport`,
+  `register::BotRegisterOutcome`, and `register::BotRegisterStatus` for
+  structured, config-ordered per-bot registration reporting.
 
 ### Changed
 
@@ -139,6 +160,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Missing `bots[].webhook_secret` now returns `ConfigError::Validation` instead
   of `ConfigError::Parse` (so the error reports all three valid source keys),
   and `config::load_from_str` now resolves `*_env` and `*_file` secret sources.
+- Removed `curl` from the `Dockerfile` runtime stage, set
+  `ENV TELEGATEWAY_CONFIG=/data/config.toml` as the single config path source of
+  truth (dropping the hardcoded `--config /data/config.toml` `CMD`), and
+  switched `HEALTHCHECK` to
+  `--interval=30s --timeout=10s --start-period=10s --retries=3 CMD ["telegateway", "healthcheck"]`,
+  supporting both HTTP and HTTPS on any configured `listen` address with a
+  smaller image attack surface.
 
 ## [0.3.0] - 2026-12-24
 

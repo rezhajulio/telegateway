@@ -118,7 +118,7 @@ outbox listing, replay, bulk requeue, `/status`, and `/metrics`.
 
 ## Configuration
 
-`telegateway --config config.toml` (default: `./config.toml`):
+`telegateway --config config.toml` (falls back to `TELEGATEWAY_CONFIG`, then `./config.toml`):
 
 ```toml
 listen = "127.0.0.1:8080"
@@ -302,6 +302,14 @@ Certificate issuance and renewal stay your job (certbot, Caddy, your CA);
 send `SIGHUP` to reload all configured TLS certificates (both `[tls]` and any
 custom `[admin.tls]`) along with hot-reloadable config without dropping connections.
 
+## CLI subcommands
+
+Running `telegateway` without a subcommand starts the gateway server. The config path is resolved in order for both the server and all subcommands: `--config <path>` (accepted before or after any subcommand), the `TELEGATEWAY_CONFIG` environment variable (when non-empty), and finally `./config.toml`:
+
+- **`telegateway check [--config <path>]`** — Perform static validation of the TOML configuration (including resolving any `*_env` / `*_file` secrets via `config::load`) and, if `[tls]` or a custom `[admin.tls]` table is configured, verify that the PEM certificates and private keys parse cleanly (does not bind listen ports). Prints non-fatal config warnings to `stderr` (unknown `allowed_updates`, low `in_flight_max_age_secs` relative to the maximum effective per-bot `delivery_timeout_secs`, public or non-loopback plaintext `admin.listen`, ineffective `ingress.trust_proxy_headers`, and `/0` wildcard CIDRs) and a concise summary (without secrets) to `stdout`; exits `0` when valid and non-zero otherwise.
+- **`telegateway healthcheck [--config <path>] [--ready] [--url <URL>] [--timeout-secs <N>] [--insecure]`** — Probe the running gateway's `/healthz` (or `/readyz` with `--ready`) endpoint and exit `0` on HTTP `200` (`--timeout-secs` accepts `1`–`300`, default `5`). When `--url` is omitted, derives the probe URL from `listen` and `[tls]` in the config (mapping `0.0.0.0` → `127.0.0.1` and `::` → `[::1]`) and skips TLS certificate verification automatically for all config-derived TLS targets because the probe connects to a raw bind IP rather than a hostname SAN. Pass `--url` to probe an explicit URL without loading a config file (`--ready` cannot be combined with `--url`; `--url https://...` verifies TLS certificates strictly unless `--insecure` is passed).
+- **`telegateway register [--config <path>] [--api-base <URL>]`** — One-shot Telegram `setWebhook` registration for every bot with a `bot_token` (resolving any `*_env` / `*_file` secrets via `config::load`) without starting the HTTP server. Requires `public_url` in config (even when `auto_register = false`), prints per-bot `ok`/`skipped`/`failed` status without secrets (and logs retry warnings to `stderr`), exits `0` when every bot succeeds or all bots are skipped (no `bot_token` configured), and exits non-zero if any bot with a token fails registration.
+
 ## Install from source
 
 You need the [Rust toolchain](https://rustup.rs) (1.94+):
@@ -322,9 +330,11 @@ See [docs/RELEASING.md](docs/RELEASING.md) for the release process,
 ## Docker
 
 Multi-stage build: Rust compiles the release binary, and the runtime image
-is `debian:bookworm-slim` with CA certificates and a container `HEALTHCHECK`
-probing `/healthz` (SQLite is statically linked). It runs as a non-root user
-and keeps the outbox database in `/data`.
+is `debian:bookworm-slim` with only `ca-certificates` installed (`curl` is
+not needed — SQLite is statically linked and the container `HEALTHCHECK` runs
+`telegateway healthcheck`, reading `TELEGATEWAY_CONFIG` and working for both
+HTTP and HTTPS on any configured `listen` port). It runs as a non-root user and
+keeps the outbox database in `/data`.
 ```sh
 docker build -t telegateway .
 docker run -d --name telegateway \
@@ -334,9 +344,38 @@ docker run -d --name telegateway \
   telegateway
 ```
 
-The container expects the config at `/data/config.toml` (override with
-`docker run ... telegateway --config /path/to/config.toml`). Set
-`listen = "0.0.0.0:8080"` in the config so the gateway is reachable outside
+The container defaults to `/data/config.toml` via `ENV TELEGATEWAY_CONFIG=/data/config.toml`.
+To use a different config path for both the gateway server and the built-in
+`HEALTHCHECK`, set `TELEGATEWAY_CONFIG`:
+
+```sh
+docker run -d --name telegateway \
+  -p 8080:8080 \
+  -e TELEGATEWAY_CONFIG=/etc/telegateway/config.toml \
+  -v ./config.toml:/etc/telegateway/config.toml:ro \
+  -v telegateway-data:/data \
+  telegateway:latest
+```
+
+Because `ENTRYPOINT ["telegateway"]` is already set, pass flags or subcommands
+directly after the image name (do not repeat `telegateway`). Passing
+`--config <path>` after the image name still works and overrides
+`TELEGATEWAY_CONFIG` for that command.
+
+For deployments that rotate or remove secret files after startup, or prefer a
+config-free healthcheck that never reads `config.toml`, override the health
+command with `--url` (add `--insecure` when probing a local `https://` IP):
+
+```sh
+docker run -d --name telegateway \
+  -p 8080:8080 \
+  --health-cmd='telegateway healthcheck --url http://127.0.0.1:8080/healthz' \
+  -v ./config.toml:/data/config.toml:ro \
+  -v telegateway-data:/data \
+  telegateway:latest
+```
+
+Set `listen = "0.0.0.0:8080"` in the config so the gateway is reachable outside
 the container.
 
 ## How it works
