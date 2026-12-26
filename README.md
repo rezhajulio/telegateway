@@ -203,33 +203,35 @@ connections or interrupting in-flight outbox deliveries:
   cooldown), `downstream_secret`, `delivery_timeout_secs`, `max_pending`,
   `rate_limit_per_minute`, `rate_limit_burst`, `global_rate_limit_per_minute`
   (unchanged bots preserve their active token buckets), `[ingress]` allowlist
-  and proxy settings (swapped together with bot configs as a single
-  `RuntimeSnapshot`, with rate-limiter and circuit-breaker updates applied
-  immediately after), and all configured TLS certificate/key files (`[tls]` and
-  any custom `[admin.tls]`). Secret sources (`*_file` and `*_env`) are
-  re-resolved on every `SIGHUP`, so rotating `webhook_secret_file` or
-  `downstream_secret_file` on disk takes effect without editing the TOML file
-  or restarting.
+  and proxy settings (swapped together with bot configs, rate-limiter updates,
+  and circuit-breaker resets), and all configured TLS certificate/key files
+  (both `[tls]` and any custom `[admin.tls]`, including updated `cert_path` /
+  `key_path` values when TLS was enabled at startup). Secret sources
+  (`webhook_secret_*` and `downstream_secret_*`) are re-resolved on every
+  `SIGHUP`, so rotating `webhook_secret_file` or `downstream_secret_file` on
+  disk takes effect without editing the TOML file or restarting (while
+  `admin.token_*` and `bot_token_*` require a restart).
 - **Secret rotation caveat:** rotating `webhook_secret` via `SIGHUP` switches
   verification immediately with **no dual-secret grace window** — Telegram will
   receive `401` until `setWebhook` is re-run with the new secret.
 - **Fail-closed:** if the updated config file cannot be read, parsed, or
   validated, `telegateway` logs an error (with TOML source lines stripped and
   type/value mismatch literals redacted in both `Display` and `Debug` so inline
-  secrets are never logged) and keeps the previous active configuration
-  untouched. Validation includes `[tls]` and `[admin.tls]` certificate/key file
-  existence checks and `*_file` / `*_env` secret resolution, so use atomic file
-  replacement (rename) when rotating TLS certs or secret files alongside
-  `SIGHUP` to avoid a momentarily missing or partially written file rejecting
-  the reload.
+  secrets are never logged) and keeps both the previous active configuration
+  and the previous TLS certificates untouched. Validation includes `[tls]` and
+  `[admin.tls]` certificate/key file existence checks and `*_file` / `*_env`
+  secret resolution, so use atomic file replacement (rename) when rotating TLS
+  certs or secret files alongside `SIGHUP` to avoid a momentarily missing or
+  partially written file rejecting the reload.
 - **Restart required:** changes to startup-only settings (`listen`, `outbox.*`,
-  `circuit_breaker.*`, `admin.*` including `admin.tls` and `admin.metrics`,
-  `otel.*`, `tls.*`, `public_url`, `auto_register`, and per-bot `bot_token`,
-  `allowed_updates`, and `delivery_concurrency`) or adding/removing `[[bots]]`
-  IDs log a warning and require a full restart (or manual `setWebhook` for
-  `bot_token`/`allowed_updates`) while still applying reloadable updates to
-  matching existing bots. Removed bots remain live until restart; to revoke a
-  bot immediately without restarting, rotate its `webhook_secret`.
+  `circuit_breaker.*`, `admin.*` including `admin.metrics` and `admin.tls` mode
+  changes, `otel.*`, toggling `[tls]` on/off, `public_url`, `auto_register`,
+  and per-bot `bot_token`, `allowed_updates`, and `delivery_concurrency`) or
+  adding/removing `[[bots]]` IDs log a warning and require a full restart (or
+  manual `setWebhook` for `bot_token`/`allowed_updates`) while still applying
+  reloadable updates to matching existing bots. Removed bots remain live until
+  restart; to revoke a bot immediately without restarting, rotate its
+  `webhook_secret`.
 
 ### OpenTelemetry & Prometheus
 

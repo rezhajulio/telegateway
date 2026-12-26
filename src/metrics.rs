@@ -113,8 +113,18 @@ impl MetricsRegistry {
 
     /// Increment `telegateway_updates_dead_lettered_total` for a configured bot.
     pub fn inc_dead_lettered(&self, bot_id: &str) {
+        self.inc_dead_lettered_by(bot_id, 1);
+    }
+
+    /// Increment `telegateway_updates_dead_lettered_total` for a configured bot
+    /// by `count`. Unknown or removed bot IDs are ignored so label cardinality
+    /// remains strictly bounded to configured bots.
+    pub fn inc_dead_lettered_by(&self, bot_id: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
         if let Some(c) = self.bots.get(bot_id) {
-            c.dead_lettered.fetch_add(1, Ordering::Relaxed);
+            c.dead_lettered.fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -510,6 +520,21 @@ mod tests {
         assert!(
             !rendered.contains("telegateway_outbox_dead"),
             "outbox_dead family must be omitted when gauges are None:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn inc_dead_lettered_by_batches_counts_and_ignores_unknown_bots() {
+        let reg = MetricsRegistry::new(["demo".to_owned()]);
+        reg.inc_dead_lettered_by("demo", 3);
+        reg.inc_dead_lettered_by("demo", 0);
+        reg.inc_dead_lettered_by("removed-bot", 5);
+
+        let rendered = reg.render_prometheus(None);
+        assert!(rendered.contains("telegateway_updates_dead_lettered_total{bot_id=\"demo\"} 3\n"));
+        assert!(
+            !rendered.contains("removed-bot"),
+            "unknown/removed bot must not be added to Prometheus output:\n{rendered}"
         );
     }
 }

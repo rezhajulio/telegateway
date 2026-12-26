@@ -123,9 +123,10 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         );
     }
     let startup_config = Arc::new(StartupConfig::from_config(&config));
-    let store = Store::open_with_max_attempts(&config.outbox.path, config.outbox.max_attempts)
-        .await
-        .context("failed to open outbox database")?;
+    let (store, startup_reset) =
+        Store::open_with_report(&config.outbox.path, Some(config.outbox.max_attempts))
+            .await
+            .context("failed to open outbox database")?;
     crate::ensure_crypto_provider();
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -145,6 +146,18 @@ pub async fn build_router(config: Config) -> anyhow::Result<BuiltApp> {
         .iter()
         .map(|b| (b.id.clone(), crate::otel::bot_attrs(&b.id)))
         .collect();
+    for (bot_id, count) in startup_reset.dead_lettered_by_bot {
+        if let Some(attrs) = bot_attrs.get(&bot_id) {
+            crate::otel::metrics()
+                .updates_dead_lettered
+                .add(count, attrs);
+        } else {
+            crate::otel::metrics()
+                .updates_dead_lettered
+                .add(count, &crate::otel::bot_attrs(&bot_id));
+        }
+        metrics.inc_dead_lettered_by(&bot_id, count);
+    }
     let bot_rejection_attrs: HashMap<String, _> = config
         .bots
         .iter()

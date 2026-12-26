@@ -1575,3 +1575,110 @@ downstream_secret_file = "secrets/downstream.secret"
         telegateway::outbox::sign_downstream_payload(downstream_v2, "demo", ts3, 3, &body3)
     );
 }
+
+#[tokio::test]
+async fn stale_in_flight_failure_does_not_retrip_breaker_after_downstream_reload() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+
+    // Old downstream (URL 1): pauses at `entered`, waits for `release`, then returns 500.
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+    let failing_router = Router::new().route(
+        "/webhook",
+        post(move |_body: String| {
+            let entered_srv = Arc::clone(&entered_srv);
+            let release_srv = Arc::clone(&release_srv);
+            async move {
+                entered_srv.wait().await;
+                release_srv.wait().await;
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }),
+    );
+    let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url1 = format!("http://{}/webhook", fail_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(fail_listener, failing_router).await.unwrap();
+    });
+
+    // Healthy replacement downstream (URL 2).
+    let (url2, mut rx2) = stub_downstream().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("outbox.db");
+    let make_toml = |downstream_url: &str| {
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{}"
+
+[circuit_breaker]
+failure_threshold = 1
+cooldown_secs = 300
+max_cooldown_secs = 600
+
+[[bots]]
+id = "demo"
+downstream_url = "{downstream_url}"
+webhook_secret = "secret-v1"
+"#,
+            db.display()
+        )
+    };
+
+    let cfg1 = config::load_from_str(&make_toml(&url1)).unwrap();
+    let built = app::build_router(cfg1).await.unwrap();
+
+    // Enqueue update 1 and start draining against URL 1.
+    built
+        .store
+        .insert("demo", 1, Some(10), &update_payload(1, 10))
+        .await
+        .unwrap();
+    let dispatcher = Arc::clone(&built.dispatchers[0]);
+    let drain_task = tokio::spawn(async move { dispatcher.drain_once().await });
+
+    // Wait deterministically until URL 1 has received update 1 (request is in flight).
+    entered.wait().await;
+
+    // Hot-reload downstream_url from URL 1 to healthy URL 2 while update 1 is still in flight.
+    let cfg2 = config::load_from_str(&make_toml(&url2)).unwrap();
+    let report = built.state.reload_from_config(&cfg2).unwrap();
+    assert_eq!(report.updated_bots, vec!["demo".to_owned()]);
+    assert_eq!(
+        built.state.breaker("demo").unwrap().state(),
+        telegateway::outbox::BreakerState::Closed
+    );
+
+    // Release URL 1 so the stale in-flight request completes with HTTP 500.
+    release.wait().await;
+    drain_task.await.unwrap();
+
+    // Because URL 1 was started under the pre-reload breaker generation, its 500
+    // MUST NOT trip the freshly reset threshold-1 breaker.
+    assert_eq!(
+        built.state.breaker("demo").unwrap().state(),
+        telegateway::outbox::BreakerState::Closed,
+        "stale in-flight failure must not re-trip breaker after downstream_url reload"
+    );
+
+    // Enqueue update 2 on a different chat and verify it delivers immediately to URL 2.
+    built
+        .store
+        .insert("demo", 2, Some(20), &update_payload(2, 20))
+        .await
+        .unwrap();
+    built.dispatchers[0].drain_once().await;
+    let body = rx2
+        .recv()
+        .await
+        .expect("update 2 must deliver immediately to healthy URL 2");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["update_id"], 2);
+}

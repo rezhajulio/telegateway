@@ -96,8 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `admin.token` (trailing `\r`/`\n` trimmed for secret files; `*_env` values
   used verbatim; secret files bounded to 16 KiB; relative paths resolved against
   the config file's parent directory; inline/`*_env`/`*_file` sources are
-  mutually exclusive; `SIGHUP` hot-reload re-resolves rotated `*_file` and
-  `*_env` secrets).
+  mutually exclusive; `SIGHUP` hot-reload re-resolves rotated
+  `webhook_secret_*` and `downstream_secret_*` sources, while `admin.token_*`
+  and `bot_token_*` require a restart).
 - CLI utility subcommands on `telegateway` (preserving default server mode when
   invoked without a subcommand, with global `--config` accepted before or after
   any subcommand and falling back to the `TELEGATEWAY_CONFIG` environment
@@ -119,6 +120,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `register::register_all_with_report`, `register::RegisterReport`,
   `register::BotRegisterOutcome`, and `register::BotRegisterStatus` for
   structured, config-ordered per-bot registration reporting.
+- Non-breaking companion APIs for metrics, outbox recovery, reload, and circuit
+  breaker safety: `outbox::InFlightResetReport`,
+  `Store::reset_in_flight_with_report`, `Store::open_with_report`,
+  `MetricsRegistry::inc_dead_lettered_by`,
+  `outbox::in_flight_sweeper_with_metrics`, `outbox::MarkFailedOutcome`,
+  `Store::mark_failed_with_outcome`, `AppState::reload_from_path_with_config`,
+  `CircuitBreaker::generation`, `BreakerHandle::generation`,
+  `CircuitBreaker::on_success_if_generation`, and
+  `CircuitBreaker::on_failure_if_generation`.
 
 ### Changed
 
@@ -167,6 +177,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--interval=30s --timeout=10s --start-period=10s --retries=3 CMD ["telegateway", "healthcheck"]`,
   supporting both HTTP and HTTPS on any configured `listen` address with a
   smaller image attack surface.
+
+### Fixed
+
+- Emit OpenTelemetry and Prometheus `updates_dead_lettered` counters when rows
+  are dead-lettered by the in-flight sweeper or startup outbox recovery.
+- Discriminate `MarkFailedOutcome::DeadLettered` vs `MarkFailedOutcome::NotInFlight`
+  (and check `Store::mark_dead`'s boolean result) so stale in-flight delivery
+  completions for rows already reclaimed by the sweeper do not falsely increment
+  dead-letter counters.
+- Gate `SIGHUP` TLS certificate reloads on successful config reload (avoiding
+  split-brain between old config and new certs), reload from updated
+  `tls.cert_path`/`tls.key_path` and custom `[admin.tls]` paths live on
+  `SIGHUP`, and install the `SIGHUP` signal listener at the start of server
+  startup before config load, DB opening, and listener binding.
+- Guard circuit-breaker transitions with a monotonic reset generation counter so
+  an in-flight delivery failing against an old `downstream_url` cannot re-trip a
+  breaker reset by `SIGHUP` hot-reload, and tighten the reload swap window
+  across `RuntimeSnapshot`, rate limiters, and breaker resets.
+- Reject non-regular files (FIFOs, directories, device nodes) on `*_file` secret
+  sources before opening while preserving symlink support (e.g. Kubernetes
+  Secret volume mounts).
+- Clamp negative `limit` values in `Store::list_before` to `0` (preventing
+  SQLite unbounded `LIMIT -1`), accumulate `Store::status_counts` with `+=`, and
+  reject query strings or fragments in `telegateway register --api-base`.
 
 ## [0.3.0] - 2026-12-24
 
