@@ -105,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
+    // Install the SIGHUP listener before loading config, opening SQLite, or
+    // binding sockets so an early SIGHUP during startup is queued instead of
+    // terminating the process via Unix's default signal disposition.
+    #[cfg(unix)]
+    let sighup_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
+
     let cfg = config::load(&config_path)
         .with_context(|| format!("failed to load config from {}", config_path.display()))?;
 
@@ -124,6 +130,18 @@ async fn run_server(config_path: PathBuf) -> anyhow::Result<()> {
             .init(),
     };
 
+    #[cfg(unix)]
+    let sighup_signal = match sighup_signal {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to install SIGHUP handler for live reload");
+            None
+        }
+    };
+
+    #[cfg(unix)]
+    let run_res = run_gateway(cfg, config_path, sighup_signal).await;
+    #[cfg(not(unix))]
     let run_res = run_gateway(cfg, config_path).await;
 
     // Flush pending telemetry before exit. Run on a blocking thread so the
@@ -375,6 +393,9 @@ async fn run_register(config_path: &Path, api_base: &str) -> anyhow::Result<()> 
     if !matches!(parsed_base.scheme(), "http" | "https") || !parsed_base.has_host() {
         anyhow::bail!("`--api-base` scheme must be http or https and include a host");
     }
+    if parsed_base.query().is_some() || parsed_base.fragment().is_some() {
+        anyhow::bail!("`--api-base` must not include a query string or fragment");
+    }
 
     let cfg = config::load(config_path)
         .with_context(|| format!("failed to load config from {}", config_path.display()))?;
@@ -414,7 +435,11 @@ async fn run_register(config_path: &Path, api_base: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-async fn run_gateway(cfg: config::Config, config_path: PathBuf) -> anyhow::Result<()> {
+async fn run_gateway(
+    cfg: config::Config,
+    config_path: PathBuf,
+    #[cfg(unix)] sighup_signal: Option<tokio::signal::unix::Signal>,
+) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let built = app::build_router(cfg.clone())
@@ -449,13 +474,15 @@ async fn run_gateway(cfg: config::Config, config_path: PathBuf) -> anyhow::Resul
     let sweeper_interval = Duration::from_secs(cfg.outbox.in_flight_sweep_secs);
     let sweeper_max_age = Duration::from_secs(cfg.outbox.in_flight_max_age_secs);
     let sweeper_max_attempts = cfg.outbox.max_attempts;
+    let sweeper_metrics = std::sync::Arc::clone(&built.state.metrics);
     let sweeper_rx = shutdown_rx.clone();
     workers.spawn(async move {
-        outbox::dispatch::in_flight_sweeper_with_max_attempts(
+        outbox::in_flight_sweeper_with_metrics(
             sweeper_store,
             sweeper_interval,
             sweeper_max_age,
             sweeper_max_attempts,
+            Some(sweeper_metrics),
             sweeper_rx,
         )
         .await;
@@ -606,9 +633,16 @@ async fn run_gateway(cfg: config::Config, config_path: PathBuf) -> anyhow::Resul
         None
     };
 
-    // Always install SIGHUP reload handler on Unix (config hot-reload + optional TLS reload).
+    // Spawn the SIGHUP reload loop using the listener registered at startup
+    // (config hot-reload + optional TLS reload).
     #[cfg(unix)]
-    spawn_sighup_reload(state, config_path, tls_reload_targets, shutdown_rx.clone());
+    spawn_sighup_reload(
+        sighup_signal,
+        state,
+        config_path,
+        tls_reload_targets,
+        shutdown_rx.clone(),
+    );
     #[cfg(not(unix))]
     let _ = (state, config_path);
 
@@ -834,19 +868,14 @@ struct TlsReloadTarget {
 
 #[cfg(unix)]
 fn spawn_sighup_reload(
+    sighup: Option<tokio::signal::unix::Signal>,
     state: telegateway::state::AppState,
     config_path: PathBuf,
-    tls_targets: Vec<TlsReloadTarget>,
+    mut tls_targets: Vec<TlsReloadTarget>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    // Register the SIGHUP listener synchronously before serving starts so
-    // an immediate SIGHUP right after startup is never missed.
-    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to install SIGHUP handler for live reload");
-            return;
-        }
+    let Some(mut sighup) = sighup else {
+        return;
     };
     tokio::spawn(async move {
         loop {
@@ -861,41 +890,70 @@ fn spawn_sighup_reload(
                     );
                     let state_for_reload = state.clone();
                     let path_for_reload = config_path.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        state_for_reload.reload_from_path(&path_for_reload)
+                    let new_cfg = match tokio::task::spawn_blocking(move || {
+                        state_for_reload.reload_from_path_with_config(&path_for_reload)
                     })
                     .await
                     {
-                        Ok(Ok(_report)) => {}
+                        Ok(Ok((_report, new_cfg))) => new_cfg,
                         Ok(Err(e)) => {
                             tracing::error!(
                                 path = %config_path.display(),
                                 error = %e,
-                                "failed to reload configuration; retaining existing config"
+                                "failed to reload configuration; retaining existing config and TLS certificates"
                             );
+                            continue;
                         }
                         Err(e) => {
                             tracing::error!(
                                 path = %config_path.display(),
                                 error = %e,
-                                "config reload task failed; retaining existing config"
+                                "config reload task failed; retaining existing config and TLS certificates"
                             );
+                            continue;
                         }
-                    }
+                    };
 
-                    for target in &tls_targets {
+                    for target in &mut tls_targets {
+                        let next_paths = match target.label {
+                            "main" => new_cfg
+                                .tls
+                                .as_ref()
+                                .map(|t| (t.cert_path.as_str(), t.key_path.as_str())),
+                            "admin" => new_cfg.admin.as_ref().and_then(|a| match a.tls.as_ref() {
+                                Some(config::AdminTlsConfig::Custom(t)) => {
+                                    Some((t.cert_path.as_str(), t.key_path.as_str()))
+                                }
+                                _ => None,
+                            }),
+                            _ => None,
+                        };
+                        let Some((new_cert_path, new_key_path)) = next_paths else {
+                            tracing::warn!(
+                                server = target.label,
+                                "TLS configuration removed or mode changed in reloaded config; \
+                                 skipping TLS certificate reload until full restart"
+                            );
+                            continue;
+                        };
+                        let paths_changed =
+                            target.cert_path != new_cert_path || target.key_path != new_key_path;
                         tracing::info!(
                             server = target.label,
+                            paths_changed,
                             "reloading TLS certificate and key"
                         );
                         match target
                             .rustls_config
-                            .reload_from_pem_file(&target.cert_path, &target.key_path)
+                            .reload_from_pem_file(new_cert_path, new_key_path)
                             .await
                         {
                             Ok(()) => {
+                                target.cert_path = new_cert_path.to_owned();
+                                target.key_path = new_key_path.to_owned();
                                 tracing::info!(
                                     server = target.label,
+                                    paths_changed,
                                     "TLS certificate and key successfully reloaded"
                                 );
                             }

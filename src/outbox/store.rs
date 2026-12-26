@@ -95,6 +95,35 @@ pub struct OutboxGaugeCounts {
     pub dead: HashMap<String, u64>,
 }
 
+/// Summary of resetting stale or startup `in_flight` outbox rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InFlightResetReport {
+    /// Number of `in_flight` rows returned to `pending`.
+    pub requeued: u64,
+    /// Number of `in_flight` rows dead-lettered because they had already
+    /// reached `max_attempts`, keyed by `bot_id`.
+    pub dead_lettered_by_bot: HashMap<String, u64>,
+}
+
+impl InFlightResetReport {
+    /// Total number of rows dead-lettered across all bots.
+    pub fn total_dead_lettered(&self) -> u64 {
+        self.dead_lettered_by_bot.values().copied().sum()
+    }
+}
+
+/// Result of recording a failed delivery attempt on an outbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkFailedOutcome {
+    /// The row was requeued as `pending` and will be retried after this delay.
+    RetryScheduled(Duration),
+    /// The row reached `max_attempts` and transitioned to `dead`.
+    DeadLettered,
+    /// The row was no longer `in_flight` (e.g. reclaimed concurrently by the
+    /// sweeper), so no status transition occurred.
+    NotInFlight,
+}
+
 /// SQLite-backed outbox storage. Clone is cheap: clones share the pool.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -106,7 +135,7 @@ impl Store {
     /// `in_flight` by a previous run as `pending` (keeping their attempt
     /// count): they may never have been delivered.
     pub async fn open(path: &str) -> Result<Self, sqlx::Error> {
-        Self::open_inner(path, None).await
+        Self::open_inner(path, None).await.map(|(store, _)| store)
     }
 
     /// Open the database and dead-letter any leftover `in_flight` rows that
@@ -115,10 +144,25 @@ impl Store {
         path: &str,
         max_attempts: u32,
     ) -> Result<Self, sqlx::Error> {
-        Self::open_inner(path, Some(max_attempts)).await
+        Self::open_inner(path, Some(max_attempts))
+            .await
+            .map(|(store, _)| store)
     }
 
-    async fn open_inner(path: &str, max_attempts: Option<u32>) -> Result<Self, sqlx::Error> {
+    /// Open the database, run migrations, reset any leftover `in_flight` rows
+    /// (dead-lettering those at or above `max_attempts` when `Some`), and
+    /// return both the [`Store`] and the startup [`InFlightResetReport`].
+    pub async fn open_with_report(
+        path: &str,
+        max_attempts: Option<u32>,
+    ) -> Result<(Self, InFlightResetReport), sqlx::Error> {
+        Self::open_inner(path, max_attempts).await
+    }
+
+    async fn open_inner(
+        path: &str,
+        max_attempts: Option<u32>,
+    ) -> Result<(Self, InFlightResetReport), sqlx::Error> {
         // WAL mode with Synchronous::Normal avoids fsync per transaction while
         // maintaining crash safety against application/OS failure.
         let options = SqliteConnectOptions::new()
@@ -134,10 +178,10 @@ impl Store {
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let store = Self { pool };
-        store
-            .reset_in_flight_with_max_attempts(None, max_attempts)
+        let report = store
+            .reset_in_flight_with_report(None, max_attempts)
             .await?;
-        Ok(store)
+        Ok((store, report))
     }
 
     /// Count of rows with status 'pending' or 'in_flight' for the given bot.
@@ -182,44 +226,63 @@ impl Store {
         stale_after: Option<Duration>,
         max_attempts: Option<u32>,
     ) -> Result<u64, sqlx::Error> {
+        let report = self
+            .reset_in_flight_with_report(stale_after, max_attempts)
+            .await?;
+        Ok(report.requeued + report.total_dead_lettered())
+    }
+
+    /// Like [`Store::reset_in_flight_with_max_attempts`], returning a
+    /// structured [`InFlightResetReport`] with per-bot dead-letter counts so
+    /// callers can emit dead-letter metrics accurately.
+    pub async fn reset_in_flight_with_report(
+        &self,
+        stale_after: Option<Duration>,
+        max_attempts: Option<u32>,
+    ) -> Result<InFlightResetReport, sqlx::Error> {
         let cutoff = stale_after.map(|max_age| {
             let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
             now_millis().saturating_sub(max_age_ms)
         });
 
-        let mut dead_lettered = 0u64;
+        let mut dead_lettered_by_bot: HashMap<String, u64> = HashMap::new();
         if let Some(max) = max_attempts {
-            let res = match cutoff {
+            let dead_bots: Vec<String> = match cutoff {
                 Some(cutoff) => {
-                    sqlx::query(
+                    sqlx::query_scalar(
                         "UPDATE outbox
                          SET status = 'dead',
                              next_attempt_at = NULL,
                              last_error = COALESCE(last_error, 'stale in-flight claim exceeded max attempts')
                          WHERE status = 'in_flight'
                            AND attempts >= ?
-                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                         RETURNING bot_id",
                     )
                     .bind(i64::from(max))
                     .bind(cutoff)
-                    .execute(&self.pool)
+                    .fetch_all(&self.pool)
                     .await?
                 }
                 None => {
-                    sqlx::query(
+                    sqlx::query_scalar(
                         "UPDATE outbox
                          SET status = 'dead',
                              next_attempt_at = NULL,
                              last_error = COALESCE(last_error, 'in-flight claim exceeded max attempts')
                          WHERE status = 'in_flight'
-                           AND attempts >= ?",
+                           AND attempts >= ?
+                         RETURNING bot_id",
                     )
                     .bind(i64::from(max))
-                    .execute(&self.pool)
+                    .fetch_all(&self.pool)
                     .await?
                 }
             };
-            dead_lettered = res.rows_affected();
+            let dead_lettered = dead_bots.len() as u64;
+            for bot_id in dead_bots {
+                *dead_lettered_by_bot.entry(bot_id).or_insert(0) += 1;
+            }
             if dead_lettered > 0 {
                 tracing::warn!(
                     dead_lettered,
@@ -254,7 +317,10 @@ impl Store {
                 "outbox: requeued in-flight updates"
             );
         }
-        Ok(requeued + dead_lettered)
+        Ok(InFlightResetReport {
+            requeued,
+            dead_lettered_by_bot,
+        })
     }
 
     /// Cheap covering-index check for whether `(bot_id, update_id)` is
@@ -458,6 +524,25 @@ impl Store {
         max_attempts: u32,
         min_delay: Option<Duration>,
     ) -> Result<Option<Duration>, sqlx::Error> {
+        match self
+            .mark_failed_with_outcome(id, error, max_attempts, min_delay)
+            .await?
+        {
+            MarkFailedOutcome::RetryScheduled(delay) => Ok(Some(delay)),
+            MarkFailedOutcome::DeadLettered | MarkFailedOutcome::NotInFlight => Ok(None),
+        }
+    }
+
+    /// Record a failed attempt with an optional minimum delay (e.g. from
+    /// `Retry-After`), distinguishing between a retry schedule, a transition
+    /// to `dead`, and a no-op because the row is no longer `in_flight`.
+    pub async fn mark_failed_with_outcome(
+        &self,
+        id: i64,
+        error: &str,
+        max_attempts: u32,
+        min_delay: Option<Duration>,
+    ) -> Result<MarkFailedOutcome, sqlx::Error> {
         let now = now_millis();
         let min_delay_ms = min_delay
             .map(|d| d.as_millis().min(3_600_000) as i64)
@@ -486,18 +571,21 @@ impl Store {
 
         let Some(row) = row else {
             tracing::warn!(id, "outbox mark_failed skipped: row not in_flight");
-            return Ok(None);
+            return Ok(MarkFailedOutcome::NotInFlight);
         };
 
         let status: String = row.get("status");
         if status == "dead" {
-            Ok(None)
+            Ok(MarkFailedOutcome::DeadLettered)
         } else {
             let next: Option<i64> = row.get("next_attempt_at");
             let delay_ms = next.unwrap_or(now).saturating_sub(now);
-            Ok(Some(Duration::from_millis(delay_ms as u64)))
+            Ok(MarkFailedOutcome::RetryScheduled(Duration::from_millis(
+                delay_ms as u64,
+            )))
         }
     }
+
     /// Outbox rows, newest first. `status` is one of `pending`,
     /// `in_flight`, `delivered`, `dead`, or `all`. Optionally filtered by
     /// bot and capped at `limit` rows.
@@ -513,7 +601,7 @@ impl Store {
     /// Outbox rows, newest first, optionally starting strictly before
     /// `before_id` for cursor pagination. `status` is one of `pending`,
     /// `in_flight`, `delivered`, `dead`, or `all`. Optionally filtered by
-    /// bot and capped at `limit` rows.
+    /// bot and capped at `limit` rows (negative limits are clamped to `0`).
     pub async fn list_before(
         &self,
         status: &str,
@@ -533,7 +621,9 @@ impl Store {
         if let Some(before) = before_id {
             builder.push(" AND id < ").push_bind(before);
         }
-        builder.push(" ORDER BY id DESC LIMIT ").push_bind(limit);
+        builder
+            .push(" ORDER BY id DESC LIMIT ")
+            .push_bind(limit.max(0));
 
         let rows = builder.build().fetch_all(&self.pool).await?;
         Ok(rows
@@ -858,10 +948,10 @@ impl Store {
             let n: i64 = row.get("n");
             let entry = counts.entry(bot_id).or_default();
             match status.as_str() {
-                "pending" => entry.pending = n,
-                "in_flight" => entry.in_flight = n,
-                "delivered" => entry.delivered = n,
-                "dead" => entry.dead = n,
+                "pending" => entry.pending += n,
+                "in_flight" => entry.in_flight += n,
+                "delivered" => entry.delivered += n,
+                "dead" => entry.dead += n,
                 _ => {}
             }
         }
@@ -1393,6 +1483,92 @@ mod tests {
                 delivered: 0,
                 dead: 1,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_in_flight_with_report_tallies_dead_lettered_per_bot_and_requeued() {
+        let (_dir, store) = fresh_store().await;
+        // bot-a uids 1 & 2 -> attempts=2, bot-b uid 10 -> attempts=2.
+        store.insert("bot-a", 1, None, "{}").await.unwrap();
+        store.insert("bot-a", 2, None, "{}").await.unwrap();
+        store.insert("bot-b", 10, None, "{}").await.unwrap();
+        store.claim_due("bot-a", 10).await.unwrap();
+        store.claim_due("bot-b", 10).await.unwrap();
+        store.reset_in_flight(None).await.unwrap();
+        store.claim_due("bot-a", 10).await.unwrap();
+        store.claim_due("bot-b", 10).await.unwrap();
+        // bot-a uid 3 -> attempts=1 (requeued, not dead-lettered).
+        store.insert("bot-a", 3, None, "{}").await.unwrap();
+        store.claim_due("bot-a", 10).await.unwrap();
+
+        let report = store
+            .reset_in_flight_with_report(Some(Duration::ZERO), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.total_dead_lettered(), 3);
+        assert_eq!(report.dead_lettered_by_bot.get("bot-a").copied(), Some(2));
+        assert_eq!(report.dead_lettered_by_bot.get("bot-b").copied(), Some(1));
+        assert_eq!(store.status_of("bot-a", 1).await.unwrap(), "dead");
+        assert_eq!(store.status_of("bot-a", 2).await.unwrap(), "dead");
+        assert_eq!(store.status_of("bot-b", 10).await.unwrap(), "dead");
+        assert_eq!(store.status_of("bot-a", 3).await.unwrap(), "pending");
+    }
+
+    #[tokio::test]
+    async fn mark_failed_with_outcome_discriminates_retry_dead_and_not_in_flight() {
+        let (_dir, store) = fresh_store().await;
+        store.insert("demo", 1, None, "{}").await.unwrap();
+
+        // Attempt 1 with max_attempts = 2 -> RetryScheduled.
+        let claimed = store.claim_due("demo", 1).await.unwrap();
+        let outcome = store
+            .mark_failed_with_outcome(claimed[0].id, "500", 2, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::MarkFailedOutcome::RetryScheduled(_)
+        ));
+
+        // Calling mark_failed while the row is `pending` (e.g. reclaimed by sweeper) -> NotInFlight.
+        let not_in_flight = store
+            .mark_failed_with_outcome(claimed[0].id, "500", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(not_in_flight, super::MarkFailedOutcome::NotInFlight);
+        assert_eq!(store.status_of("demo", 1).await.unwrap(), "pending");
+
+        // Attempt 2 with max_attempts = 2 -> DeadLettered.
+        store.force_due(claimed[0].id).await.unwrap();
+        let claimed2 = store.claim_due("demo", 1).await.unwrap();
+        assert_eq!(claimed2[0].attempts, 2);
+        let dead = store
+            .mark_failed_with_outcome(claimed2[0].id, "500", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(dead, super::MarkFailedOutcome::DeadLettered);
+        assert_eq!(store.status_of("demo", 1).await.unwrap(), "dead");
+
+        // Calling mark_failed again on an already-dead row -> NotInFlight.
+        let already_dead = store
+            .mark_failed_with_outcome(claimed2[0].id, "500", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(already_dead, super::MarkFailedOutcome::NotInFlight);
+    }
+
+    #[tokio::test]
+    async fn list_before_clamps_negative_limit_to_empty() {
+        let (_dir, store) = fresh_store().await;
+        store.insert("demo", 1, None, "{}").await.unwrap();
+        store.insert("demo", 2, None, "{}").await.unwrap();
+
+        let rows = store.list_before("all", None, None, -1).await.unwrap();
+        assert!(
+            rows.is_empty(),
+            "negative limit must return empty instead of SQLite unbounded LIMIT -1"
         );
     }
 }

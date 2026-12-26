@@ -11,10 +11,13 @@ pub mod dispatch;
 mod store;
 
 pub use breaker::{BreakerHandle, BreakerState, CircuitBreaker, Decision};
-pub use dispatch::{DeliveryError, Dispatcher, deliver_payload, sign_downstream_payload};
+pub use dispatch::{
+    DeliveryError, Dispatcher, deliver_payload, in_flight_sweeper_with_metrics,
+    sign_downstream_payload,
+};
 pub use store::{
-    IngressPrecheck, InsertOutcome, OUTBOX_STATUSES, OutboxCounts, OutboxEntry, OutboxGaugeCounts,
-    OutboxRow, Store,
+    InFlightResetReport, IngressPrecheck, InsertOutcome, MarkFailedOutcome, OUTBOX_STATUSES,
+    OutboxCounts, OutboxEntry, OutboxGaugeCounts, OutboxRow, Store,
 };
 
 /// Exponential backoff with jitter for a 1-based attempt number:

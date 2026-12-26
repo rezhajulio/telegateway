@@ -1061,3 +1061,104 @@ async fn downstream_secret_sends_valid_signature_and_omits_when_unset() {
     assert_eq!(ts_none, None);
     assert_eq!(sig_none, None);
 }
+
+#[tokio::test]
+async fn sweeper_and_startup_dead_letters_increment_metrics_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("outbox.db");
+    let db_str = db.to_str().unwrap();
+
+    // Seed a leftover `in_flight` row that already reached `max_attempts = 2`
+    // before opening the gateway via `app::build_router`.
+    {
+        let seed_store = Store::open(db_str).await.unwrap();
+        seed_store.insert("demo", 1, None, "{}").await.unwrap();
+        seed_store.claim_due("demo", 1).await.unwrap();
+        seed_store.reset_in_flight(None).await.unwrap();
+        let claimed = seed_store.claim_due("demo", 1).await.unwrap();
+        assert_eq!(claimed[0].attempts, 2);
+        seed_store.close().await;
+    }
+
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+
+[outbox]
+path = "{db_str}"
+max_attempts = 2
+
+[admin]
+token = "admin-metrics-token-0123456789abcdef"
+metrics = true
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:1/webhook"
+webhook_secret = "s3cret"
+"#
+    );
+    let cfg = telegateway::config::load_from_str(&toml).unwrap();
+    let built = telegateway::app::build_router(cfg).await.unwrap();
+
+    // Startup recovery must have dead-lettered update 1 and incremented the counter.
+    assert_eq!(built.store.status_of("demo", 1).await.unwrap(), "dead");
+    let after_startup = built.state.metrics.render_prometheus(None);
+    assert!(
+        after_startup.contains("telegateway_updates_dead_lettered_total{bot_id=\"demo\"} 1\n"),
+        "expected startup dead-letter count = 1:\n{after_startup}"
+    );
+
+    // Seed a second row stuck `in_flight` at `attempts = 2` and let the
+    // runtime sweeper dead-letter it.
+    built.store.insert("demo", 2, None, "{}").await.unwrap();
+    built.store.claim_due("demo", 1).await.unwrap();
+    built.store.reset_in_flight(None).await.unwrap();
+    let claimed2 = built.store.claim_due("demo", 1).await.unwrap();
+    assert_eq!(claimed2[0].attempts, 2);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sweeper = tokio::spawn(telegateway::outbox::in_flight_sweeper_with_metrics(
+        built.store.clone(),
+        Duration::from_secs(1),
+        Duration::ZERO,
+        2,
+        Some(Arc::clone(&built.state.metrics)),
+        shutdown_rx,
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if built.store.status_of("demo", 2).await.unwrap() == "dead" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sweeper to dead-letter update 2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    sweeper.await.unwrap();
+
+    // Verify /metrics HTTP endpoint reflects both startup (1) + sweeper (1) = 2.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, built.router).await.unwrap();
+    });
+    let body = reqwest::Client::new()
+        .get(format!("http://{addr}/metrics"))
+        .bearer_auth("admin-metrics-token-0123456789abcdef")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("telegateway_updates_dead_lettered_total{bot_id=\"demo\"} 2\n"),
+        "expected /metrics dead_lettered_total = 2 after startup + sweep:\n{body}"
+    );
+}

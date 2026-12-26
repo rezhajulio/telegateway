@@ -13,8 +13,8 @@ use tokio::sync::Notify;
 
 use crate::{
     config::{
-        AdminConfig, BotConfig, CircuitBreakerConfig, Config, ConfigError, OtelConfig,
-        OutboxConfig, TlsConfig,
+        AdminConfig, AdminTlsConfig, BotConfig, CircuitBreakerConfig, Config, ConfigError,
+        OtelConfig, OutboxConfig, TlsConfig,
     },
     ingress::IngressPolicy,
     metrics::{MetricsRegistry, RejectionReason},
@@ -27,11 +27,13 @@ use crate::{
 /// source-IP policy).
 ///
 /// `bots` and `ingress` are swapped together as a single snapshot on `SIGHUP`
-/// (with concurrent reloads serialized). Note that an in-flight webhook request
-/// that already passed [`crate::routes::webhook::require_allowed_ip`] before
-/// the swap may read the post-swap [`BotConfig`] in the handler (which fails
-/// closed with `401` on secret mismatch), and rate-limiter / circuit-breaker
-/// updates apply immediately after the snapshot swap.
+/// (with concurrent reloads serialized), with rate-limiter updates and
+/// circuit-breaker resets applied alongside the swap so readers observing the
+/// post-swap snapshot immediately see the matching limiters and reset breaker
+/// state. Note that an in-flight webhook request that already passed
+/// [`crate::routes::webhook::require_allowed_ip`] before the swap may still
+/// read the post-swap [`BotConfig`] in the handler (which fails closed with
+/// `401` on secret mismatch).
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     /// Bot configs indexed by id for O(1) routing and forwarding.
@@ -303,8 +305,25 @@ impl StartupConfig {
                 if old_listen != new_listen {
                     changed.push("admin.listen".to_owned());
                 }
-                if old_tls != new_tls {
-                    changed.push("admin.tls".to_owned());
+                match (old_tls, new_tls) {
+                    (
+                        Some(AdminTlsConfig::Custom(TlsConfig {
+                            cert_path: _old_cert_path,
+                            key_path: _old_key_path,
+                        })),
+                        Some(AdminTlsConfig::Custom(TlsConfig {
+                            cert_path: _new_cert_path,
+                            key_path: _new_key_path,
+                        })),
+                    ) => {
+                        // When custom `[admin.tls]` is enabled at startup,
+                        // changing `cert_path` or `key_path` is live-reloaded
+                        // on `SIGHUP`.
+                    }
+                    _ if old_tls != new_tls => {
+                        changed.push("admin.tls".to_owned());
+                    }
+                    _ => {}
                 }
                 if old_metrics != new_metrics {
                     changed.push("admin.metrics".to_owned());
@@ -339,20 +358,16 @@ impl StartupConfig {
             (None, None) => {}
             (
                 Some(TlsConfig {
-                    cert_path: old_cert_path,
-                    key_path: old_key_path,
+                    cert_path: _old_cert_path,
+                    key_path: _old_key_path,
                 }),
                 Some(TlsConfig {
-                    cert_path: new_cert_path,
-                    key_path: new_key_path,
+                    cert_path: _new_cert_path,
+                    key_path: _new_key_path,
                 }),
             ) => {
-                if old_cert_path != new_cert_path {
-                    changed.push("tls.cert_path".to_owned());
-                }
-                if old_key_path != new_key_path {
-                    changed.push("tls.key_path".to_owned());
-                }
+                // When `[tls]` is enabled at startup, changing `tls.cert_path`
+                // or `tls.key_path` is live-reloaded on `SIGHUP`.
             }
             _ => changed.push("tls".to_owned()),
         }
@@ -500,12 +515,13 @@ impl AppState {
     /// allowlist settings.
     ///
     /// `bots` and `ingress` are swapped together inside a single
-    /// [`RuntimeSnapshot`] while concurrent reloads are serialized. An
-    /// in-flight request that passed
-    /// [`crate::routes::webhook::require_allowed_ip`] before the swap may read
-    /// the post-swap [`BotConfig`] in the handler (failing closed with `401` on
-    /// secret mismatch), and rate-limiter / circuit-breaker updates apply
-    /// immediately after the snapshot swap.
+    /// [`RuntimeSnapshot`] while concurrent reloads are serialized, with
+    /// rate-limiter updates and circuit-breaker resets applied alongside the
+    /// swap so readers observing the post-swap snapshot immediately see the
+    /// updated limiters and reset breaker state. An in-flight request that
+    /// already passed [`crate::routes::webhook::require_allowed_ip`] before the
+    /// swap may still read the post-swap [`BotConfig`] in the handler (failing
+    /// closed with `401` on secret mismatch).
     ///
     /// If validation fails, the existing runtime configuration is left
     /// completely untouched. When a bot's `downstream_url` changes, its circuit
@@ -706,17 +722,25 @@ impl AppState {
                 bots: next_bots,
                 ingress: new_ingress,
             });
+            // Apply snapshot swap, rate-limiter updates, and circuit-breaker
+            // resets together while holding `runtime.write()` so no reader can
+            // observe the post-swap `BotConfig` with pre-swap rate limits or
+            // breaker state (neither `AdmissionPolicy` nor `CircuitBreaker`
+            // ever acquires `runtime`).
             let mut runtime_guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
             *runtime_guard = next_snapshot;
-        }
-
-        for (id, rpm, burst, global_rpm) in rate_limit_updates {
-            self.policy.update_bot_limits(&id, rpm, burst, global_rpm);
+            for (id, rpm, burst, global_rpm) in rate_limit_updates {
+                self.policy.update_bot_limits(&id, rpm, burst, global_rpm);
+            }
+            for id in &downstream_changed_bots {
+                if let Some(breaker) = self.breakers.get(id) {
+                    breaker.reset();
+                }
+            }
         }
 
         for id in &downstream_changed_bots {
-            if let Some(breaker) = self.breakers.get(id) {
-                breaker.reset();
+            if self.breakers.contains_key(id) {
                 if let Some(attrs) = self.bot_attrs.get(id) {
                     crate::otel::metrics().breaker_state.record(0, attrs);
                 }
@@ -758,13 +782,27 @@ impl AppState {
         })
     }
 
+    /// Read, parse, validate, and apply reloadable configuration from `path`,
+    /// returning both the [`ReloadReport`] and the validated [`Config`].
+    ///
+    /// On I/O, parse, or validation error, the existing runtime configuration
+    /// is left completely untouched.
+    pub fn reload_from_path_with_config(
+        &self,
+        path: &Path,
+    ) -> Result<(ReloadReport, Config), ConfigError> {
+        let new_config = crate::config::load(path)?;
+        let report = self.reload_from_config(&new_config)?;
+        Ok((report, new_config))
+    }
+
     /// Read, parse, validate, and apply reloadable configuration from `path`.
     ///
     /// On I/O, parse, or validation error, the existing runtime configuration
     /// is left completely untouched.
     pub fn reload_from_path(&self, path: &Path) -> Result<ReloadReport, ConfigError> {
-        let new_config = crate::config::load(path)?;
-        self.reload_from_config(&new_config)
+        self.reload_from_path_with_config(path)
+            .map(|(report, _)| report)
     }
 }
 
@@ -1207,14 +1245,56 @@ webhook_secret = "secret-alpha-v1"
             "admin.metrics",
             "otel.endpoint",
             "otel.service_name",
-            "tls.cert_path",
-            "tls.key_path",
         ] {
             assert!(
                 diff.contains(&expected.to_owned()),
                 "expected `{expected}` in restart_required_changes, got {diff:?}"
             );
         }
+        // Changing `[tls]` cert_path/key_path when TLS is already enabled is live-reloaded.
+        assert!(
+            !diff.iter().any(|k| k.starts_with("tls")),
+            "tls path changes should be live-reloaded, not restart-required: {diff:?}"
+        );
+
+        // Toggling `[tls]` off still requires a restart.
+        let mut cfg_no_tls = cfg1.clone();
+        cfg_no_tls.tls = None;
+        assert!(
+            startup
+                .diff_restart_required(&cfg_no_tls)
+                .contains(&"tls".to_owned())
+        );
+
+        // Changing custom `[admin.tls]` paths when both configs use custom `[admin.tls]`
+        // is live-reloaded; switching custom `[admin.tls]` to `false` requires a restart.
+        let mut cfg_custom_admin1 = cfg1.clone();
+        cfg_custom_admin1.admin.as_mut().unwrap().tls = Some(
+            crate::config::AdminTlsConfig::Custom(crate::config::TlsConfig {
+                cert_path: cert1.display().to_string(),
+                key_path: key1.display().to_string(),
+            }),
+        );
+        let mut cfg_custom_admin2 = cfg_custom_admin1.clone();
+        cfg_custom_admin2.admin.as_mut().unwrap().tls = Some(
+            crate::config::AdminTlsConfig::Custom(crate::config::TlsConfig {
+                cert_path: cert2.display().to_string(),
+                key_path: key2.display().to_string(),
+            }),
+        );
+        let startup_custom = super::StartupConfig::from_config(&cfg_custom_admin1);
+        assert!(
+            startup_custom
+                .diff_restart_required(&cfg_custom_admin2)
+                .is_empty(),
+            "custom [admin.tls] path changes should be live-reloaded"
+        );
+        assert!(
+            startup_custom
+                .diff_restart_required(&cfg1)
+                .contains(&"admin.tls".to_owned()),
+            "switching custom [admin.tls] to admin.tls = false must require a restart"
+        );
     }
 
     #[tokio::test]

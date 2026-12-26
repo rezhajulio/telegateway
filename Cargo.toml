@@ -10,7 +10,7 @@ authors = ["Rezha Julio <contact@rezhajulio.id>"]
 readme = "README.md"
 keywords = ["telegram", "webhook", "gateway", "bot", "reverse-proxy"]
 categories = ["network-programming"]
-exclude = ["example/", "Dockerfile", ".dockerignore", ".github/"]
+exclude = ["AGENTS.md", "example/", "Dockerfile", ".dockerignore", ".github/"]
 
 [[bin]]
 name = "telegateway"

@@ -219,21 +219,24 @@ connections or in-flight deliveries:
   immediately with no dual-secret grace window — Telegram will receive `401`
   until `setWebhook` is re-run with the new secret.
 - The same `SIGHUP` also reloads all configured TLS certificate and private key
-  files (`[tls]` and any custom `[admin.tls]`).
+  files (`[tls]` and any custom `[admin.tls]`, including updated `cert_path` /
+  `key_path` values when TLS was enabled at startup) — gated on the config
+  reload succeeding so a bad config never rotates TLS certs out from under the
+  retained config.
 - Invalid configs fail closed: an error is logged (with TOML source lines
   stripped and serde type/value mismatch literals scrubbed from both `Display`
-  and `Debug` so inline secrets cannot leak) and the previous active
-  configuration remains untouched. Validation includes `[tls]` and `[admin.tls]`
-  file existence checks, so non-atomic cert replacement that momentarily
-  removes a cert file will reject the reload.
+  and `Debug` so inline secrets cannot leak) and both the previous active
+  configuration and previous TLS certificates remain untouched. Validation
+  includes `[tls]` and `[admin.tls]` file existence checks, so non-atomic cert
+  replacement that momentarily removes a cert file will reject the reload.
 - Changes to startup-only settings (`listen`, `outbox.*`, `circuit_breaker.*`,
-  `admin.*` including `admin.tls` and `admin.metrics`, `otel.*`, `tls.*`,
-  `public_url`, `auto_register`, and per-bot `bot_token`, `allowed_updates`,
-  and `delivery_concurrency`) or adding/removing bot IDs log a warning stating
-  that a full restart (or manual `setWebhook`) is required, while still
-  applying reloadable updates to all matching existing bots. Removed bots
-  remain live until restart (revocation requires restart or rotating
-  `webhook_secret`).
+  `admin.*` including `admin.metrics` and `admin.tls` mode changes, `otel.*`,
+  toggling `[tls]` on/off, `public_url`, `auto_register`, and per-bot
+  `bot_token`, `allowed_updates`, and `delivery_concurrency`) or adding/removing
+  bot IDs log a warning stating that a full restart (or manual `setWebhook`) is
+  required, while still applying reloadable updates to all matching existing
+  bots. Removed bots remain live until restart (revocation requires restart or
+  rotating `webhook_secret`).
 
 With `auto_register = true` and `public_url` set, the gateway calls
 `setWebhook` for every bot that has a `bot_token` when it starts, in a

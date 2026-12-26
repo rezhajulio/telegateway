@@ -19,7 +19,8 @@ use crate::{
 };
 
 use super::{
-    BreakerHandle, BreakerState, CircuitBreaker, Decision, OutboxRow, Store, now_millis, now_secs,
+    BreakerHandle, BreakerState, CircuitBreaker, Decision, MarkFailedOutcome, OutboxRow, Store,
+    now_millis, now_secs,
 };
 
 fn decision_gauge_state(decision: &Decision) -> u8 {
@@ -545,6 +546,10 @@ impl DispatcherInner {
         self.breaker.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn breaker_generation(&self) -> u64 {
+        self.lock_breaker().generation()
+    }
+
     fn decide(&self) -> Decision {
         self.lock_breaker().decide(Instant::now())
     }
@@ -577,10 +582,24 @@ impl DispatcherInner {
         }
     }
 
+    #[cfg(test)]
     fn record_breaker_success(&self) {
+        let generation = self.breaker_generation();
+        self.record_breaker_success_for(generation);
+    }
+
+    fn record_breaker_success_for(&self, expected_generation: u64) {
         let otel_update = {
             let mut breaker = self.lock_breaker();
-            breaker.on_success();
+            if !breaker.on_success_if_generation(expected_generation) {
+                tracing::debug!(
+                    bot_id = %self.bot_id,
+                    expected_generation,
+                    current_generation = breaker.generation(),
+                    "ignoring stale delivery success after circuit breaker reset"
+                );
+                return;
+            }
             let state = decision_gauge_state(&breaker.decide(Instant::now()));
             self.sync_breaker_state(state)
         };
@@ -591,10 +610,24 @@ impl DispatcherInner {
         }
     }
 
+    #[cfg(test)]
     fn record_breaker_failure(&self, now: Instant) {
+        let generation = self.breaker_generation();
+        self.record_breaker_failure_for(generation, now);
+    }
+
+    fn record_breaker_failure_for(&self, expected_generation: u64, now: Instant) {
         let otel_update = {
             let mut breaker = self.lock_breaker();
-            breaker.on_failure(now);
+            if !breaker.on_failure_if_generation(expected_generation, now) {
+                tracing::debug!(
+                    bot_id = %self.bot_id,
+                    expected_generation,
+                    current_generation = breaker.generation(),
+                    "ignoring stale delivery failure after circuit breaker reset"
+                );
+                return;
+            }
             let state = decision_gauge_state(&breaker.decide(now));
             self.sync_breaker_state(state)
         };
@@ -678,10 +711,11 @@ impl DispatcherInner {
         row: &OutboxRow,
         error: &DeliveryError,
         context: &'static str,
+        breaker_generation: u64,
     ) {
         let err_str = error.to_string();
         let metrics = crate::otel::metrics();
-        self.record_breaker_failure(Instant::now());
+        self.record_breaker_failure_for(breaker_generation, Instant::now());
         metrics.updates_failed.add(1, &self.bot_attrs);
         if let Some(registry) = self.metrics.get() {
             registry.inc_failed(&self.bot_id);
@@ -699,10 +733,10 @@ impl DispatcherInner {
         };
         match self
             .store
-            .mark_failed_with_min_delay(row.id, &err_str, self.max_attempts, min_delay)
+            .mark_failed_with_outcome(row.id, &err_str, self.max_attempts, min_delay)
             .await
         {
-            Ok(Some(delay)) => tracing::warn!(
+            Ok(MarkFailedOutcome::RetryScheduled(delay)) => tracing::warn!(
                 bot_id = %self.bot_id,
                 update_id = row.update_id,
                 attempt = row.attempts,
@@ -710,7 +744,7 @@ impl DispatcherInner {
                 error = %err_str,
                 "{context} failed, retrying"
             ),
-            Ok(None) => {
+            Ok(MarkFailedOutcome::DeadLettered) => {
                 metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
                     registry.inc_dead_lettered(&self.bot_id);
@@ -723,6 +757,12 @@ impl DispatcherInner {
                     "{context} failed, dead-lettered"
                 );
             }
+            Ok(MarkFailedOutcome::NotInFlight) => tracing::warn!(
+                bot_id = %self.bot_id,
+                update_id = row.update_id,
+                error = %err_str,
+                "{context} failed, row no longer in_flight; skipping dead-letter counter"
+            ),
             Err(e) => tracing::error!(
                 bot_id = %self.bot_id,
                 update_id = row.update_id,
@@ -740,10 +780,15 @@ impl DispatcherInner {
     async fn deliver_row(&self, row: &OutboxRow) -> DeliveryOutcome {
         let started = Instant::now();
         let metrics = crate::otel::metrics();
+        // Capture `breaker_gen` BEFORE reading `current_bot()`: config reload
+        // swaps the snapshot first and resets the breaker second, so a delivery
+        // that reads an old `downstream_url` is guaranteed to hold a stale
+        // generation and cannot trip the freshly reset breaker.
+        let breaker_gen = self.breaker_generation();
         let bot = self.current_bot();
         match deliver_payload(&self.http, &bot, row.update_id, &row.payload).await {
             Ok(_) => {
-                self.record_breaker_success();
+                self.record_breaker_success_for(breaker_gen);
                 metrics.updates_delivered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
                     registry.inc_delivered(&self.bot_id);
@@ -764,28 +809,43 @@ impl DispatcherInner {
                 if is_permanent(&error) {
                     let err_str = error.to_string();
                     metrics.updates_failed.add(1, &self.bot_attrs);
-                    metrics.updates_dead_lettered.add(1, &self.bot_attrs);
                     if let Some(registry) = self.metrics.get() {
                         registry.inc_failed(&self.bot_id);
-                        registry.inc_dead_lettered(&self.bot_id);
                     }
-                    if let Err(e) = self.store.mark_dead(row.id, &err_str).await {
-                        tracing::error!(
-                            bot_id = %self.bot_id,
-                            update_id = row.update_id,
-                            error = %e,
-                            "failed to mark permanent failure dead"
-                        );
+                    match self.store.mark_dead(row.id, &err_str).await {
+                        Ok(true) => {
+                            metrics.updates_dead_lettered.add(1, &self.bot_attrs);
+                            if let Some(registry) = self.metrics.get() {
+                                registry.inc_dead_lettered(&self.bot_id);
+                            }
+                            tracing::warn!(
+                                bot_id = %self.bot_id,
+                                update_id = row.update_id,
+                                error = %err_str,
+                                "permanent delivery failure, dead-lettered"
+                            );
+                        }
+                        Ok(false) => {
+                            tracing::warn!(
+                                bot_id = %self.bot_id,
+                                update_id = row.update_id,
+                                error = %err_str,
+                                "permanent delivery failure, row no longer in_flight; skipping dead-letter counter"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                bot_id = %self.bot_id,
+                                update_id = row.update_id,
+                                error = %e,
+                                "failed to mark permanent failure dead"
+                            );
+                        }
                     }
-                    tracing::warn!(
-                        bot_id = %self.bot_id,
-                        update_id = row.update_id,
-                        error = %err_str,
-                        "permanent delivery failure, dead-lettered"
-                    );
                     DeliveryOutcome::DeadLettered
                 } else {
-                    self.record_transient_failure(row, &error, "delivery").await;
+                    self.record_transient_failure(row, &error, "delivery", breaker_gen)
+                        .await;
                     DeliveryOutcome::RetryableFailure
                 }
             }
@@ -835,10 +895,12 @@ impl DispatcherInner {
         );
         let started = Instant::now();
         let metrics = crate::otel::metrics();
+        // Capture `breaker_gen` BEFORE reading `current_bot()` (see `deliver_row`).
+        let breaker_gen = self.breaker_generation();
         let bot = self.current_bot();
         match deliver_payload(&self.http, &bot, row.update_id, &row.payload).await {
             Ok(_) => {
-                self.record_breaker_success();
+                self.record_breaker_success_for(breaker_gen);
                 metrics.updates_delivered.add(1, &self.bot_attrs);
                 if let Some(registry) = self.metrics.get() {
                     registry.inc_delivered(&self.bot_id);
@@ -875,7 +937,7 @@ impl DispatcherInner {
                     // is not wedged, while preserving backoff on remaining
                     // rows if normal deliveries are still failing.
                     let err_str = error.to_string();
-                    self.record_breaker_success();
+                    self.record_breaker_success_for(breaker_gen);
                     if let Err(e) = self.store.requeue(&[row.id]).await {
                         tracing::error!(
                             bot_id = %self.bot_id,
@@ -904,7 +966,7 @@ impl DispatcherInner {
                     );
                     return false;
                 }
-                self.record_transient_failure(&row, &error, "probe delivery")
+                self.record_transient_failure(&row, &error, "probe delivery", breaker_gen)
                     .await;
             }
         }
@@ -923,7 +985,7 @@ pub async fn in_flight_sweeper(
     max_age: Duration,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    in_flight_sweeper_inner(store, sweep_interval, max_age, None, shutdown).await;
+    in_flight_sweeper_inner(store, sweep_interval, max_age, None, None, shutdown).await;
 }
 
 /// Like [`in_flight_sweeper`], but dead-letters stale `in_flight` rows whose
@@ -936,7 +998,38 @@ pub async fn in_flight_sweeper_with_max_attempts(
     max_attempts: u32,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    in_flight_sweeper_inner(store, sweep_interval, max_age, Some(max_attempts), shutdown).await;
+    in_flight_sweeper_inner(
+        store,
+        sweep_interval,
+        max_age,
+        Some(max_attempts),
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// Like [`in_flight_sweeper_with_max_attempts`], also incrementing the
+/// attached [`MetricsRegistry`] (in addition to OpenTelemetry
+/// `telegateway.updates.dead_lettered`) whenever the sweeper dead-letters stale
+/// `in_flight` rows.
+pub async fn in_flight_sweeper_with_metrics(
+    store: Store,
+    sweep_interval: Duration,
+    max_age: Duration,
+    max_attempts: u32,
+    metrics: Option<Arc<MetricsRegistry>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    in_flight_sweeper_inner(
+        store,
+        sweep_interval,
+        max_age,
+        Some(max_attempts),
+        metrics,
+        shutdown,
+    )
+    .await;
 }
 
 async fn in_flight_sweeper_inner(
@@ -944,6 +1037,7 @@ async fn in_flight_sweeper_inner(
     sweep_interval: Duration,
     max_age: Duration,
     max_attempts: Option<u32>,
+    metrics: Option<Arc<MetricsRegistry>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let period = sweep_interval.max(Duration::from_secs(1));
@@ -962,11 +1056,23 @@ async fn in_flight_sweeper_inner(
         if *shutdown.borrow() {
             break;
         }
-        if let Err(e) = store
-            .reset_in_flight_with_max_attempts(Some(max_age), max_attempts)
+        match store
+            .reset_in_flight_with_report(Some(max_age), max_attempts)
             .await
         {
-            tracing::error!(error = %e, "outbox in-flight sweep failed");
+            Ok(report) => {
+                for (bot_id, count) in report.dead_lettered_by_bot {
+                    crate::otel::metrics()
+                        .updates_dead_lettered
+                        .add(count, &crate::otel::bot_attrs(&bot_id));
+                    if let Some(registry) = &metrics {
+                        registry.inc_dead_lettered_by(&bot_id, count);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "outbox in-flight sweep failed");
+            }
         }
     }
 }
@@ -1195,6 +1301,43 @@ mod tests {
         assert_ne!(
             sig,
             super::sign_downstream_payload(secret, "demo", 1_700_000_001, 42, payload)
+        );
+    }
+
+    #[tokio::test]
+    async fn record_transient_failure_skips_dead_letter_counter_when_row_requeued() {
+        let (_tmp, dispatcher) = test_dispatcher(Duration::from_secs(60)).await;
+        let registry = std::sync::Arc::new(super::MetricsRegistry::new(["demo".to_owned()]));
+        let dispatcher = dispatcher.with_metrics_registry(std::sync::Arc::clone(&registry));
+
+        let store = dispatcher.inner.store.clone();
+        store.insert("demo", 1, None, "{}").await.unwrap();
+        let claimed = store.claim_due("demo", 1).await.unwrap();
+        let row = &claimed[0];
+
+        // Simulate the in-flight sweeper reclaiming the row back to `pending`
+        // before the slow in-flight delivery finishes with a transient error.
+        store.reset_in_flight(Some(Duration::ZERO)).await.unwrap();
+        assert_eq!(store.status_of("demo", 1).await.unwrap(), "pending");
+
+        let err = super::DeliveryError::Status {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            retry_after: None,
+        };
+        let breaker_gen = dispatcher.inner.breaker_generation();
+        dispatcher
+            .inner
+            .record_transient_failure(row, &err, "delivery", breaker_gen)
+            .await;
+
+        let rendered = registry.render_prometheus(None);
+        assert!(
+            rendered.contains("telegateway_updates_failed_total{bot_id=\"demo\"} 1\n"),
+            "failed counter should still reflect the failed attempt:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("telegateway_updates_dead_lettered_total{bot_id=\"demo\"} 0\n"),
+            "dead-letter counter must NOT increment when row was not in_flight:\n{rendered}"
         );
     }
 }

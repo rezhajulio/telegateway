@@ -606,3 +606,120 @@ async fn rejects_garbage_pem() {
     let result = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path).await;
     assert!(result.is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_gates_tls_reload_on_valid_config_and_reloads_updated_cert_paths() {
+    telegateway::ensure_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let (cert1, key1, ca1_pem) = self_signed_pems_in(dir.path(), "v1");
+    let (cert2, key2, ca2_pem) = self_signed_pems_in(dir.path(), "v2");
+    let (cert3, key3, ca3_pem) = self_signed_pems_in(dir.path(), "v3");
+    let db = dir.path().join("outbox.db");
+    let port = free_port();
+    let config_path = dir.path().join("config.toml");
+
+    let write_cfg = |cert: &std::path::Path, key: &std::path::Path| {
+        let toml = format!(
+            r#"
+listen = "127.0.0.1:{port}"
+
+[outbox]
+path = "{}"
+
+[tls]
+cert_path = "{}"
+key_path = "{}"
+
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:1/webhook"
+webhook_secret = "s3cret"
+"#,
+            db.display(),
+            cert.display(),
+            key.display()
+        );
+        std::fs::write(&config_path, toml).unwrap();
+    };
+
+    write_cfg(&cert1, &key1);
+
+    let mut gateway = spawn_gateway(&config_path);
+    let client1 = client_trusting_only(&ca1_pem);
+    let url = format!("https://127.0.0.1:{port}/healthz");
+    wait_until_ready(&mut gateway, &client1, &url).await;
+
+    // 1. Overwrite cert1/key1 on disk with cert2/key2 AND corrupt config.toml.
+    //    SIGHUP must fail config reload AND skip TLS reload so old cert1 stays active.
+    std::fs::copy(&cert2, &cert1).unwrap();
+    std::fs::copy(&key2, &key1).unwrap();
+    std::fs::write(&config_path, "this is = [invalid toml").unwrap();
+
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &gateway.child.id().to_string()])
+        .status()
+        .expect("failed to send SIGHUP");
+    assert!(status.success(), "kill -HUP failed");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if gateway
+            .read_logs()
+            .contains("retaining existing config and TLS certificates")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for failed SIGHUP log\nlogs:\n{}",
+            gateway.read_logs()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Listener must still serve cert1 (NOT cert2).
+    let fresh_client1 = client_trusting_only(&ca1_pem);
+    let fresh_client2 = client_trusting_only(&ca2_pem);
+    assert_eq!(
+        fresh_client1.get(&url).send().await.unwrap().status(),
+        200,
+        "old cert1 must remain active when config reload fails"
+    );
+    assert!(
+        fresh_client2.get(&url).send().await.is_err(),
+        "new cert2 must NOT be loaded when config reload fails"
+    );
+
+    // 2. Write a valid config pointing tls.cert_path/key_path to BRAND NEW paths
+    //    (cert3/key3) and send SIGHUP. The running HTTPS listener must switch to cert3.
+    write_cfg(&cert3, &key3);
+
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &gateway.child.id().to_string()])
+        .status()
+        .expect("failed to send second SIGHUP");
+    assert!(status.success(), "second kill -HUP failed");
+
+    let client3 = client_trusting_only(&ca3_pem);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client3.get(&url).send().await
+            && resp.status() == 200
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SIGHUP reload to updated cert_path/key_path\nlogs:\n{}",
+            gateway.read_logs()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let post_reload_client1 = client_trusting_only(&ca1_pem);
+    assert!(
+        post_reload_client1.get(&url).send().await.is_err(),
+        "old cert1 should no longer be served after reloading to cert3 paths"
+    );
+}

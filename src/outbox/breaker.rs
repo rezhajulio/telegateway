@@ -67,6 +67,12 @@ impl BreakerHandle {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reset();
     }
+
+    /// Return the underlying circuit breaker's current reset generation.
+    pub fn generation(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation()
+    }
 }
 
 enum State {
@@ -87,6 +93,7 @@ pub struct CircuitBreaker {
     cooldown: Duration,
     max_cooldown: Duration,
     state: State,
+    generation: u64,
 }
 
 impl CircuitBreaker {
@@ -106,7 +113,19 @@ impl CircuitBreaker {
             state: State::Closed {
                 consecutive_failures: 0,
             },
+            generation: 0,
         }
+    }
+
+    /// Monotonic counter incremented each time [`Self::reset`] is called.
+    ///
+    /// Dispatchers capture the generation before starting a delivery and pass
+    /// it to [`Self::on_success_if_generation`] or
+    /// [`Self::on_failure_if_generation`] so stale in-flight outcomes from
+    /// before a `downstream_url` hot-reload cannot affect the freshly reset
+    /// breaker.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Decide whether a delivery may proceed at `now`.
@@ -157,15 +176,40 @@ impl CircuitBreaker {
         };
     }
 
-    /// Force the breaker back to `Closed` with zero consecutive failures.
+    /// Record a delivery success only when [`Self::generation`] matches
+    /// `expected_generation`. Returns `true` when applied, or `false` when
+    /// ignored as stale.
+    pub fn on_success_if_generation(&mut self, expected_generation: u64) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
+        self.on_success();
+        true
+    }
+
+    /// Force the breaker back to `Closed` with zero consecutive failures and
+    /// advance [`Self::generation`].
     ///
     /// Used when a bot's `downstream_url` changes during live configuration
     /// reload so failover to a new healthy downstream takes effect immediately
-    /// without waiting out an open cooldown.
+    /// without waiting out an open cooldown or being re-tripped by an
+    /// already-in-flight failure against the old URL.
     pub fn reset(&mut self) {
         self.state = State::Closed {
             consecutive_failures: 0,
         };
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Record a delivery failure only when [`Self::generation`] matches
+    /// `expected_generation`. Returns `true` when applied, or `false` when
+    /// ignored as stale.
+    pub fn on_failure_if_generation(&mut self, expected_generation: u64, now: Instant) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
+        self.on_failure(now);
+        true
     }
 
     /// A delivery failed. Trips the breaker at the threshold; a failed
@@ -412,5 +456,44 @@ mod tests {
         b.on_failure(t0);
         b.on_failure(t0);
         assert_eq!(b.decide(t0), Decision::Allow);
+    }
+
+    #[test]
+    fn reset_advances_generation_and_ignores_stale_generation_outcomes() {
+        let mut b = CircuitBreaker::new(
+            "demo".to_owned(),
+            1,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+        let t0 = Instant::now();
+        let gen0 = b.generation();
+        assert_eq!(gen0, 0);
+
+        b.reset();
+        let gen1 = b.generation();
+        assert_eq!(gen1, 1);
+
+        // Stale failure from generation 0 must be ignored and leave breaker closed.
+        assert!(!b.on_failure_if_generation(gen0, t0));
+        assert_eq!(b.state(t0), BreakerState::Closed);
+
+        // Current-generation failure trips the threshold-1 breaker.
+        assert!(b.on_failure_if_generation(gen1, t0));
+        assert_eq!(b.state(t0), BreakerState::Open);
+
+        // Stale success from generation 0 must NOT close the breaker.
+        assert!(!b.on_success_if_generation(gen0));
+        assert_eq!(b.state(t0), BreakerState::Open);
+
+        // Current-generation success closes the breaker.
+        assert!(b.on_success_if_generation(gen1));
+        assert_eq!(b.state(t0), BreakerState::Closed);
+
+        // BreakerHandle also exposes generation.
+        let handle = BreakerHandle::new(Arc::new(Mutex::new(b)));
+        assert_eq!(handle.generation(), 1);
+        handle.reset();
+        assert_eq!(handle.generation(), 2);
     }
 }

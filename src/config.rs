@@ -581,6 +581,27 @@ fn is_valid_env_var_name(name: &str) -> bool {
 fn read_secret_file(spec: &SecretSpec<'_>, path: &Path) -> Result<String, ConfigError> {
     use std::io::Read as _;
 
+    // Verify the target is a regular file before opening (following symlinks
+    // so Kubernetes Secret volume mounts continue to work). Opening a FIFO
+    // without a writer would block indefinitely, and directories or device
+    // nodes are not valid secret files.
+    let meta = std::fs::metadata(path).map_err(|e| {
+        ConfigError::Validation(format!(
+            "{}`{}`: cannot read secret file `{}`: {e}",
+            spec.prefix,
+            spec.file_key,
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::Validation(format!(
+            "{}`{}`: secret file `{}` must be a regular file",
+            spec.prefix,
+            spec.file_key,
+            path.display()
+        )));
+    }
+
     let file = std::fs::File::open(path).map_err(|e| {
         ConfigError::Validation(format!(
             "{}`{}`: cannot read secret file `{}`: {e}",
@@ -590,9 +611,9 @@ fn read_secret_file(spec: &SecretSpec<'_>, path: &Path) -> Result<String, Config
         ))
     })?;
 
-    // Cap the read with `Read::take` rather than `metadata().len()` so
-    // special files like `/dev/zero` (which report length 0) cannot hang
-    // or exhaust memory.
+    // Cap the read with `Read::take` rather than `metadata().len()` as
+    // defense-in-depth against concurrent replacement with a special or
+    // growing file.
     let mut bytes = Vec::new();
     file.take(MAX_SECRET_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -3795,6 +3816,110 @@ webhook_secret = "another-inline-secret"
         assert_eq!(
             sanitize_toml_error_message("missing field `downstream_url`"),
             "missing field `downstream_url`"
+        );
+    }
+
+    #[test]
+    fn rejects_non_regular_secret_files_and_allows_symlink_to_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("secret-dir");
+        std::fs::create_dir(&subdir).unwrap();
+
+        // Directory is rejected as non-regular file.
+        let dir_toml = format!(
+            r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+            subdir.display()
+        );
+        let err = load_from_str(&dir_toml).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(msg.contains("must be a regular file"), "{msg}");
+
+        #[cfg(unix)]
+        {
+            // Character device (/dev/null) is rejected without opening.
+            let devnull_toml = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "/dev/null"
+"#;
+            let err = load_from_str(devnull_toml).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Validation(_)));
+            assert!(msg.contains("must be a regular file"), "{msg}");
+
+            // FIFO (named pipe) is rejected immediately without blocking on open().
+            let fifo_path = dir.path().join("secret.fifo");
+            if let Ok(status) = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                && status.success()
+            {
+                let fifo_toml = format!(
+                    r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+                    fifo_path.display()
+                );
+                let err = load_from_str(&fifo_toml).unwrap_err();
+                let msg = err.to_string();
+                assert!(matches!(err, ConfigError::Validation(_)));
+                assert!(msg.contains("must be a regular file"), "{msg}");
+            }
+
+            // Symlink pointing to a valid regular file (Kubernetes Secret mount) succeeds.
+            let target = dir.path().join("real-secret.txt");
+            std::fs::write(&target, "k8s-mounted-webhook-secret\n").unwrap();
+            let link = dir.path().join("mounted-secret.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let link_toml = format!(
+                r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret_file = "{}"
+"#,
+                link.display()
+            );
+            let cfg = load_from_str(&link_toml).unwrap();
+            assert_eq!(cfg.bots[0].webhook_secret, "k8s-mounted-webhook-secret");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_inline_secret_combined_with_env_or_file_source() {
+        let toml_text = r#"
+listen = "127.0.0.1:8080"
+[[bots]]
+id = "demo"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = ""
+webhook_secret_env = "MY_WEBHOOK_SECRET"
+"#;
+        let err = load_from_str_with(
+            toml_text,
+            None,
+            env_map(&[("MY_WEBHOOK_SECRET", "valid-secret")]),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Validation(_)));
+        assert!(
+            msg.contains("specify at most one of `webhook_secret`, `webhook_secret_env`, or `webhook_secret_file`"),
+            "expected mutual-exclusion error, got: {msg}"
         );
     }
 }

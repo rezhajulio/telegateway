@@ -1049,3 +1049,48 @@ webhook_secret = "s3cret"
         "expected wildcard allow_cidrs warning, got: {stderr2}"
     );
 }
+
+#[tokio::test]
+async fn register_rejects_api_base_with_query_or_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = write_config(
+        dir.path(),
+        "register-api-base.toml",
+        r#"
+listen = "127.0.0.1:8080"
+public_url = "https://gateway.example.com"
+
+[[bots]]
+id = "demo"
+bot_token = "123456:valid_token"
+downstream_url = "http://127.0.0.1:8081/webhook"
+webhook_secret = "s3cret"
+"#,
+    );
+
+    for bad_base in [
+        "https://api.telegram.org?foo=bar",
+        "https://api.telegram.org/custom#frag",
+    ] {
+        let out = run_cli(
+            &[
+                "register",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--api-base",
+                bad_base,
+            ],
+            dir.path(),
+        )
+        .await;
+        assert!(
+            !out.status.success(),
+            "expected register to reject --api-base `{bad_base}`"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("must not include a query string or fragment"),
+            "unexpected stderr for `{bad_base}`: {stderr}"
+        );
+    }
+}
